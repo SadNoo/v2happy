@@ -12,6 +12,9 @@ import (
 	"hash/fnv"
 	"io/ioutil"
 	"math"
+	"regexp"
+	"runtime"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -30,6 +33,7 @@ import (
 	"v2ray.com/core/common/sspanelruntime"
 	"v2ray.com/core/features/inbound"
 	featureStats "v2ray.com/core/features/stats"
+	coreProxy "v2ray.com/core/proxy"
 	"v2ray.com/core/proxy/vmess"
 	vmessInbound "v2ray.com/core/proxy/vmess/inbound"
 	"v2ray.com/core/transport/internet"
@@ -39,6 +43,14 @@ const mainInboundTagPrefix = "sspanel-vmess-node-"
 const reportBatchSize = 200
 const reportFailureRetrySeconds = 30
 const dbOperationTimeout = 15 * time.Second
+const retiringTrafficGraceReports = 5
+const idleTrafficCounterGraceReports = 10
+const detectLogMaxPending = 10000
+const blockIPRetentionSeconds = 3600
+const blockIPMaxEntries = 20000
+const blockIPQueryLimit = 50000
+const aliveIPPerUserMax = 8
+const aliveIPNodeMax = 20000
 
 var (
 	errNodeNotFound              = errors.New("sspanel node not found")
@@ -60,6 +72,8 @@ type App struct {
 	multiNode  bool
 	portAccess sync.Mutex
 	portOwners map[int]int
+
+	lastMemoryReport time.Time
 }
 
 type nodeRuntime struct {
@@ -68,22 +82,38 @@ type nodeRuntime struct {
 	inboundTag string
 	multiNode  bool
 
-	access        sync.RWMutex
-	users         map[int]panelUser
-	retiringUsers map[int]panelUser
-	aliveIPs      map[int]map[string]struct{}
-	disconnected  map[int]map[string]struct{}
-	lastTraffic   map[int]trafficPair
+	access              sync.RWMutex
+	users               map[int]panelUser
+	retiringUsers       map[int]panelUser
+	retiringIdle        map[int]int
+	aliveIPs            map[int]map[string]struct{}
+	disconnected        map[int]map[string]struct{}
+	forbiddenIPs        map[int]map[string]struct{}
+	forbiddenPort       map[int][]portRange
+	blockedIPs          map[string]int64
+	detectRules         []detectRule
+	detectLogs          map[detectLogKey]struct{}
+	lastTraffic         map[int]trafficPair
+	idleTrafficCounters map[int]int
+	activeConns         map[int]int
 
-	inboundSignature  string
-	inboundSettings   vmessNodeSettings
-	inboundUsers      []panelUser
-	cachedUsers       []panelUser
-	userListSignature string
-	lastTrafficReport time.Time
-	lastAliveIPReport time.Time
-	lastNodeReport    time.Time
-	lastOnlineReport  time.Time
+	inboundSignature    string
+	inboundSettings     vmessNodeSettings
+	inboundHandler      inbound.Handler
+	inboundUsers        []panelUser
+	cachedUsers         []panelUser
+	userListSignature   string
+	lastTrafficReport   time.Time
+	lastAliveIPReport   time.Time
+	lastNodeReport      time.Time
+	lastOnlineReport    time.Time
+	lastBlockIPSync     int64
+	detectSignature     string
+	inboundRebuilds     int64
+	inboundUserUpdates  int64
+	inboundUsersAdded   int64
+	inboundUsersRemoved int64
+	inboundUsersChanged int64
 }
 
 type panelNode struct {
@@ -101,6 +131,8 @@ type panelUser struct {
 	ID                  int
 	Passwd              string
 	DisconnectIP        string
+	ForbiddenIP         string
+	ForbiddenPort       string
 	VmessEmail          string
 	VmessUUID           string
 	UplinkCounterName   string
@@ -131,15 +163,37 @@ type trafficDelta struct {
 }
 
 type trafficReportStats struct {
-	Users              int
-	RawU               int64
-	RawD               int64
-	NodeBandwidthDelta int64
+	Users                           int
+	RawU                            int64
+	RawD                            int64
+	NodeBandwidthDelta              int64
+	IdleCounterUnregisterCandidates int
 }
 
 type aliveIPRecord struct {
 	UserID int
 	IP     string
+}
+
+type portRange struct {
+	From uint16
+	To   uint16
+}
+
+type detectRule struct {
+	ID      int
+	Regexp  string
+	Pattern *regexp.Regexp
+}
+
+type detectLogKey struct {
+	UserID int
+	ListID int
+}
+
+type blockIPItem struct {
+	IP        string
+	Timestamp int64
 }
 
 func New(ctx context.Context, config *Config) (*App, error) {
@@ -197,15 +251,22 @@ func normalizeNodeIDs(raw []uint32) ([]uint32, error) {
 
 func newNodeRuntime(app *App, nodeID int, multiNode bool) *nodeRuntime {
 	return &nodeRuntime{
-		app:           app,
-		nodeID:        nodeID,
-		inboundTag:    inboundTag(nodeID),
-		multiNode:     multiNode,
-		users:         make(map[int]panelUser),
-		retiringUsers: make(map[int]panelUser),
-		aliveIPs:      make(map[int]map[string]struct{}),
-		disconnected:  make(map[int]map[string]struct{}),
-		lastTraffic:   make(map[int]trafficPair),
+		app:                 app,
+		nodeID:              nodeID,
+		inboundTag:          inboundTag(nodeID),
+		multiNode:           multiNode,
+		users:               make(map[int]panelUser),
+		retiringUsers:       make(map[int]panelUser),
+		retiringIdle:        make(map[int]int),
+		aliveIPs:            make(map[int]map[string]struct{}),
+		disconnected:        make(map[int]map[string]struct{}),
+		forbiddenIPs:        make(map[int]map[string]struct{}),
+		forbiddenPort:       make(map[int][]portRange),
+		blockedIPs:          make(map[string]int64),
+		detectLogs:          make(map[detectLogKey]struct{}),
+		lastTraffic:         make(map[int]trafficPair),
+		idleTrafficCounters: make(map[int]int),
+		activeConns:         make(map[int]int),
 	}
 }
 
@@ -270,6 +331,41 @@ func (a *App) RecordAliveIP(email string, ip string) {
 	rt.recordAliveIP(userID, ip)
 }
 
+func (a *App) RecordConnectionOpen(email string) {
+	rt, userID, ok := a.nodeByUserEmail(email)
+	if !ok {
+		return
+	}
+	rt.addActiveConnection(userID)
+}
+
+func (a *App) RecordConnectionClose(email string) {
+	rt, userID, ok := a.nodeByUserEmail(email)
+	if !ok {
+		return
+	}
+	rt.removeActiveConnection(userID)
+}
+
+func (rt *nodeRuntime) addActiveConnection(userID int) {
+	rt.access.Lock()
+	if rt.activeConns == nil {
+		rt.activeConns = make(map[int]int)
+	}
+	rt.activeConns[userID]++
+	rt.access.Unlock()
+}
+
+func (rt *nodeRuntime) removeActiveConnection(userID int) {
+	rt.access.Lock()
+	if count := rt.activeConns[userID]; count > 1 {
+		rt.activeConns[userID] = count - 1
+	} else {
+		delete(rt.activeConns, userID)
+	}
+	rt.access.Unlock()
+}
+
 func (rt *nodeRuntime) recordAliveIP(userID int, ip string) {
 	rt.access.RLock()
 	if ips := rt.aliveIPs[userID]; ips != nil {
@@ -288,26 +384,95 @@ func (rt *nodeRuntime) recordAliveIP(userID int, ip string) {
 	if _, ok := rt.aliveIPs[userID]; !ok {
 		rt.aliveIPs[userID] = make(map[string]struct{})
 	}
+	if _, found := rt.aliveIPs[userID][ip]; found {
+		return
+	}
+	if len(rt.aliveIPs[userID]) >= aliveIPPerUserMax || rt.aliveIPRecordCountLocked() >= aliveIPNodeMax {
+		return
+	}
 	rt.aliveIPs[userID][ip] = struct{}{}
 }
 
 func (a *App) ShouldReject(email string, ip string) bool {
-	rt, userID, ok := a.nodeByUserEmail(email)
-	if !ok {
-		return false
-	}
-	return rt.shouldReject(userID, ip)
+	return a.RejectSourceIP(email, ip) != ""
 }
 
-func (rt *nodeRuntime) shouldReject(userID int, ip string) bool {
+func (a *App) RejectSourceIP(email string, ip string) string {
+	rt, userID, ok := a.nodeByUserEmail(email)
+	if !ok {
+		return ""
+	}
+	return rt.rejectSourceIP(userID, ip)
+}
+
+func (rt *nodeRuntime) rejectSourceIP(userID int, ip string) string {
 	rt.access.RLock()
 	defer rt.access.RUnlock()
+	if _, found := rt.blockedIPs[normalizeRuleToken(ip)]; found {
+		return "blockedip"
+	}
 	blocked := rt.disconnected[userID]
 	if blocked == nil {
-		return false
+		return ""
 	}
-	_, found := blocked[ip]
-	return found
+	if _, found := blocked[normalizeRuleToken(ip)]; found {
+		return "disconnect_ip"
+	}
+	return ""
+}
+
+func (a *App) RejectDestination(email string, address string, port uint16) string {
+	rt, userID, ok := a.nodeByUserEmail(email)
+	if !ok {
+		return ""
+	}
+	return rt.rejectDestination(userID, address, port)
+}
+
+func (rt *nodeRuntime) rejectDestination(userID int, address string, port uint16) string {
+	normalizedAddress := normalizeRuleToken(address)
+	rt.access.RLock()
+	if blocked := rt.forbiddenIPs[userID]; len(blocked) > 0 {
+		if _, found := blocked[normalizedAddress]; found {
+			rt.access.RUnlock()
+			return "forbidden_ip"
+		}
+	}
+	for _, item := range rt.forbiddenPort[userID] {
+		if item.From <= port && port <= item.To {
+			rt.access.RUnlock()
+			return "forbidden_port"
+		}
+	}
+	target := normalizedAddress + ":" + strconv.Itoa(int(port))
+	matchedRuleID := 0
+	for _, rule := range rt.detectRules {
+		if rule.Pattern == nil {
+			continue
+		}
+		if rule.Pattern.MatchString(normalizedAddress) || rule.Pattern.MatchString(target) {
+			matchedRuleID = rule.ID
+			break
+		}
+	}
+	rt.access.RUnlock()
+	if matchedRuleID != 0 {
+		rt.access.Lock()
+		rt.queueDetectLogLocked(userID, matchedRuleID)
+		rt.access.Unlock()
+		return "blockedrule"
+	}
+	return ""
+}
+
+func (rt *nodeRuntime) queueDetectLogLocked(userID int, listID int) {
+	if rt.detectLogs == nil {
+		rt.detectLogs = make(map[detectLogKey]struct{})
+	}
+	if len(rt.detectLogs) >= detectLogMaxPending {
+		return
+	}
+	rt.detectLogs[detectLogKey{UserID: userID, ListID: listID}] = struct{}{}
 }
 
 func (a *App) nodeByUserEmail(email string) (*nodeRuntime, int, bool) {
@@ -328,7 +493,7 @@ func (a *App) nodeByUserEmail(email string) (*nodeRuntime, int, bool) {
 
 func (a *App) mysqlDSN() string {
 	mysql := a.config.GetMySQL()
-	return fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?charset=utf8mb4&parseTime=true&loc=Local",
+	return fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?charset=utf8mb4&parseTime=true&loc=Local&timeout=10s&readTimeout=15s&writeTimeout=15s",
 		mysql.GetUser(), mysql.GetPassword(), mysql.GetHost(), mysql.GetPort(), mysql.GetDBName())
 }
 
@@ -371,6 +536,8 @@ func (a *App) loop() {
 }
 
 func (a *App) syncOnce() error {
+	defer a.logMemoryDiagnostics(time.Now())
+
 	var firstErr error
 	successCount := 0
 	for _, nodeID := range a.nodeOrder {
@@ -437,6 +604,12 @@ func (rt *nodeRuntime) syncOnce() error {
 	if err != nil {
 		return err
 	}
+	if err := rt.syncBlockIPs(now); err != nil {
+		logWarning("SSPanel WARNING: failed to sync block ips, node_id="+strconv.Itoa(rt.nodeID), err)
+	}
+	if err := rt.syncDetectRules(); err != nil {
+		logWarning("SSPanel WARNING: failed to sync detect rules, node_id="+strconv.Itoa(rt.nodeID), err)
+	}
 	inboundUpdated, err := rt.ensureInbound(settings, users, usersReloaded)
 	if err != nil {
 		a.releasePort(rt.nodeID)
@@ -458,6 +631,8 @@ func (rt *nodeRuntime) syncOnce() error {
 	aliveRecords := 0
 	nodeReported := false
 	onlineReported := false
+	statsCountersUnregistered := 0
+	idleCounterUnregisterCandidates := 0
 
 	if reportDue(rt.lastTrafficReport, a.config.GetTrafficReportInterval(), now) {
 		trafficReported = true
@@ -468,7 +643,8 @@ func (rt *nodeRuntime) syncOnce() error {
 		} else {
 			markReportSuccess(&rt.lastTrafficReport, now)
 			trafficStats = stats
-			rt.pruneRetiringUsers(activeTraffic)
+			statsCountersUnregistered = rt.pruneRetiringUsers(activeTraffic)
+			idleCounterUnregisterCandidates = stats.IdleCounterUnregisterCandidates
 		}
 	}
 	if reportDue(rt.lastOnlineReport, a.config.GetOnlineReportInterval(), now) {
@@ -502,8 +678,11 @@ func (rt *nodeRuntime) syncOnce() error {
 			aliveRecords = records
 		}
 	}
+	if err := rt.uploadDetectLogs(); err != nil {
+		logWarning("SSPanel WARNING: failed to upload detect logs, node_id="+strconv.Itoa(rt.nodeID), err)
+	}
 
-	logInfo("SSPanel INFO: sync completed, node_id=", rt.nodeID, " allowed_users=", len(users), " users_reloaded=", usersReloaded, " online_users=", onlineUsers, " inbound_updated=", inboundUpdated, " traffic_reported=", trafficReported, " traffic_users=", trafficStats.Users, " raw_upload=", trafficStats.RawU, " raw_download=", trafficStats.RawD, " node_bandwidth_delta=", trafficStats.NodeBandwidthDelta, " alive_reported=", aliveReported, " alive_records=", aliveRecords, " node_reported=", nodeReported, " online_reported=", onlineReported)
+	logInfo("SSPanel INFO: sync completed, node_id=", rt.nodeID, " allowed_users=", len(users), " users_reloaded=", usersReloaded, " online_users=", onlineUsers, " inbound_updated=", inboundUpdated, " traffic_reported=", trafficReported, " traffic_users=", trafficStats.Users, " raw_upload=", trafficStats.RawU, " raw_download=", trafficStats.RawD, " node_bandwidth_delta=", trafficStats.NodeBandwidthDelta, " stats_counters_unregistered=", statsCountersUnregistered, " idle_counter_unregister_candidates=", idleCounterUnregisterCandidates, " alive_reported=", aliveReported, " alive_records=", aliveRecords, " node_reported=", nodeReported, " online_reported=", onlineReported)
 	return nil
 }
 
@@ -534,7 +713,7 @@ WHERE id = ?`, nodeID)
 }
 
 func (a *App) loadUsers(node panelNode) ([]panelUser, error) {
-	query := "SELECT id, passwd, COALESCE(disconnect_ip, '')\n" +
+	query := "SELECT id, passwd, COALESCE(disconnect_ip, ''), COALESCE(forbidden_ip, ''), COALESCE(forbidden_port, '')\n" +
 		"FROM `user`\n" +
 		"WHERE ((class >= ? AND node_group = ?) OR is_admin = 1)\n" +
 		"  AND enable = 1\n" +
@@ -542,7 +721,7 @@ func (a *App) loadUsers(node panelNode) ([]panelUser, error) {
 		"  AND transfer_enable > u + d"
 	args := []interface{}{node.NodeClass, node.NodeGroup}
 	if node.NodeGroup == 0 {
-		query = "SELECT id, passwd, COALESCE(disconnect_ip, '')\n" +
+		query = "SELECT id, passwd, COALESCE(disconnect_ip, ''), COALESCE(forbidden_ip, ''), COALESCE(forbidden_port, '')\n" +
 			"FROM `user`\n" +
 			"WHERE (class >= ? OR is_admin = 1)\n" +
 			"  AND enable = 1\n" +
@@ -562,7 +741,7 @@ func (a *App) loadUsers(node panelNode) ([]panelUser, error) {
 	users := make([]panelUser, 0, 256)
 	for rows.Next() {
 		var user panelUser
-		if err := rows.Scan(&user.ID, &user.Passwd, &user.DisconnectIP); err != nil {
+		if err := rows.Scan(&user.ID, &user.Passwd, &user.DisconnectIP, &user.ForbiddenIP, &user.ForbiddenPort); err != nil {
 			return nil, err
 		}
 		user.prepareRuntimeFields(node.ID, a.multiNode)
@@ -593,7 +772,7 @@ func (rt *nodeRuntime) loadUsersCached(node panelNode) ([]panelUser, bool, error
 }
 
 func (a *App) loadUserListSignature(node panelNode) (string, error) {
-	query := "SELECT CAST(COUNT(*) AS CHAR), CAST(COALESCE(SUM(id), 0) AS CHAR), CAST(COALESCE(SUM(CRC32(CONCAT_WS('#', id, passwd, COALESCE(disconnect_ip, '')))), 0) AS CHAR)\n" +
+	query := "SELECT CAST(COUNT(*) AS CHAR), CAST(COALESCE(SUM(id), 0) AS CHAR), CAST(COALESCE(SUM(CRC32(CONCAT_WS('#', id, passwd, COALESCE(disconnect_ip, ''), COALESCE(forbidden_ip, ''), COALESCE(forbidden_port, '')))), 0) AS CHAR)\n" +
 		"FROM `user`\n" +
 		"WHERE ((class >= ? AND node_group = ?) OR is_admin = 1)\n" +
 		"  AND enable = 1\n" +
@@ -601,7 +780,7 @@ func (a *App) loadUserListSignature(node panelNode) (string, error) {
 		"  AND transfer_enable > u + d"
 	args := []interface{}{node.NodeClass, node.NodeGroup}
 	if node.NodeGroup == 0 {
-		query = "SELECT CAST(COUNT(*) AS CHAR), CAST(COALESCE(SUM(id), 0) AS CHAR), CAST(COALESCE(SUM(CRC32(CONCAT_WS('#', id, passwd, COALESCE(disconnect_ip, '')))), 0) AS CHAR)\n" +
+		query = "SELECT CAST(COUNT(*) AS CHAR), CAST(COALESCE(SUM(id), 0) AS CHAR), CAST(COALESCE(SUM(CRC32(CONCAT_WS('#', id, passwd, COALESCE(disconnect_ip, ''), COALESCE(forbidden_ip, ''), COALESCE(forbidden_port, '')))), 0) AS CHAR)\n" +
 			"FROM `user`\n" +
 			"WHERE (class >= ? OR is_admin = 1)\n" +
 			"  AND enable = 1\n" +
@@ -619,21 +798,42 @@ func (a *App) loadUserListSignature(node panelNode) (string, error) {
 }
 
 func (rt *nodeRuntime) ensureInbound(settings vmessNodeSettings, users []panelUser, usersReloaded bool) (bool, error) {
-	if !usersReloaded && rt.inboundSignature != "" && sameInboundSettings(settings, rt.inboundSettings) {
-		return false, nil
-	}
 	signature := inboundFingerprint(settings, users)
 	if signature == rt.inboundSignature {
 		return false, nil
 	}
-	if err := rt.replaceInbound(settings, users); err != nil {
+
+	if rt.inboundSignature != "" && sameInboundSettings(settings, rt.inboundSettings) {
+		added, removed, changed, err := rt.updateInboundUsers(settings, users)
+		if err == nil {
+			rt.inboundUsers = clonePanelUsers(users)
+			rt.inboundSignature = signature
+			rt.inboundUserUpdates++
+			rt.inboundUsersAdded += int64(added)
+			rt.inboundUsersRemoved += int64(removed)
+			rt.inboundUsersChanged += int64(changed)
+			logInfo("SSPanel INFO: inbound users updated, node_id=", rt.nodeID, " added=", added, " removed=", removed, " changed=", changed, " users=", len(users))
+			return true, nil
+		}
+		logWarning("SSPanel WARNING: incremental inbound user update failed; rebuilding inbound, node_id="+strconv.Itoa(rt.nodeID), err)
+	}
+
+	reason := "initial"
+	if rt.inboundSignature != "" {
+		if sameInboundSettings(settings, rt.inboundSettings) {
+			reason = "incremental_update_fallback"
+		} else {
+			reason = "settings_changed"
+		}
+	}
+	if err := rt.replaceInbound(settings, users, reason); err != nil {
 		return false, err
 	}
 	rt.inboundSignature = signature
 	return true, nil
 }
 
-func (rt *nodeRuntime) replaceInbound(settings vmessNodeSettings, users []panelUser) error {
+func (rt *nodeRuntime) replaceInbound(settings vmessNodeSettings, users []panelUser, reason string) error {
 	handler, err := rt.newInboundHandler(settings, users)
 	if err != nil {
 		return err
@@ -652,8 +852,11 @@ func (rt *nodeRuntime) replaceInbound(settings vmessNodeSettings, users []panelU
 		return err
 	}
 	rt.inboundSettings = settings
-	rt.inboundUsers = users
-	logInfo("SSPanel INFO: inbound rebuilt, node_id=", rt.nodeID, " listen=0.0.0.0:", settings.Port, " users=", len(users))
+	rt.inboundHandler = handler
+	rt.inboundUsers = clonePanelUsers(users)
+	rt.inboundRebuilds++
+	debug.FreeOSMemory()
+	logInfo("SSPanel INFO: inbound rebuilt, node_id=", rt.nodeID, " reason=", reason, " listen=0.0.0.0:", settings.Port, " users=", len(users), " rebuilds=", rt.inboundRebuilds)
 	return nil
 }
 
@@ -699,6 +902,109 @@ func (rt *nodeRuntime) newInboundHandler(settings vmessNodeSettings, users []pan
 	return proxymanInbound.NewHandler(rt.app.ctx, inboundConfig)
 }
 
+func (rt *nodeRuntime) updateInboundUsers(settings vmessNodeSettings, users []panelUser) (int, int, int, error) {
+	if rt.inboundHandler == nil {
+		return 0, 0, 0, newError("missing existing inbound handler").AtError()
+	}
+	getInbound, ok := rt.inboundHandler.(coreProxy.GetInbound)
+	if !ok {
+		return 0, 0, 0, newError("existing inbound handler does not expose proxy inbound").AtError()
+	}
+	userManager, ok := getInbound.GetInbound().(coreProxy.UserManager)
+	if !ok {
+		return 0, 0, 0, newError("existing VMess inbound does not support user management").AtError()
+	}
+
+	oldUsers := make(map[string]panelUser, len(rt.inboundUsers))
+	for _, user := range rt.inboundUsers {
+		oldUsers[user.VmessEmail] = user
+	}
+	newUsers := make(map[string]panelUser, len(users))
+	for _, user := range users {
+		newUsers[user.VmessEmail] = user
+	}
+
+	type userChange struct {
+		oldUser panelUser
+		newUser panelUser
+	}
+	removedUsers := make([]panelUser, 0)
+	addedUsers := make([]panelUser, 0)
+	changedUsers := make([]userChange, 0)
+
+	for email, oldUser := range oldUsers {
+		newUser, ok := newUsers[email]
+		if !ok {
+			removedUsers = append(removedUsers, oldUser)
+			continue
+		}
+		if oldUser.VmessUUID != newUser.VmessUUID {
+			changedUsers = append(changedUsers, userChange{oldUser: oldUser, newUser: newUser})
+		}
+	}
+	for email, newUser := range newUsers {
+		if _, ok := oldUsers[email]; !ok {
+			addedUsers = append(addedUsers, newUser)
+		}
+	}
+
+	ctx := context.Background()
+	for _, user := range removedUsers {
+		if err := userManager.RemoveUser(ctx, user.VmessEmail); err != nil {
+			return 0, 0, 0, err
+		}
+	}
+	for _, change := range changedUsers {
+		if err := userManager.RemoveUser(ctx, change.oldUser.VmessEmail); err != nil {
+			return 0, 0, 0, err
+		}
+	}
+	for _, user := range addedUsers {
+		memoryUser, err := vmessMemoryUser(settings, user)
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		if err := userManager.AddUser(ctx, memoryUser); err != nil {
+			return 0, 0, 0, err
+		}
+	}
+	for _, change := range changedUsers {
+		memoryUser, err := vmessMemoryUser(settings, change.newUser)
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		if err := userManager.AddUser(ctx, memoryUser); err != nil {
+			return 0, 0, 0, err
+		}
+	}
+
+	return len(addedUsers), len(removedUsers), len(changedUsers), nil
+}
+
+func vmessMemoryUser(settings vmessNodeSettings, user panelUser) (*protocol.MemoryUser, error) {
+	account := &vmess.Account{
+		Id:      user.VmessUUID,
+		AlterId: settings.AlterID,
+		SecuritySettings: &protocol.SecurityConfig{
+			Type: protocol.SecurityType_AUTO,
+		},
+	}
+	return (&protocol.User{
+		Level:   0,
+		Email:   user.VmessEmail,
+		Account: serial.ToTypedMessage(account),
+	}).ToMemoryUser()
+}
+
+func clonePanelUsers(users []panelUser) []panelUser {
+	if len(users) == 0 {
+		return nil
+	}
+	cloned := make([]panelUser, len(users))
+	copy(cloned, users)
+	return cloned
+}
+
 func (rt *nodeRuntime) restoreInbound(settings vmessNodeSettings, users []panelUser) error {
 	handler, err := rt.newInboundHandler(settings, users)
 	if err != nil {
@@ -707,6 +1013,9 @@ func (rt *nodeRuntime) restoreInbound(settings vmessNodeSettings, users []panelU
 	if err := rt.app.inboundManager.AddHandler(context.Background(), handler); err != nil {
 		return err
 	}
+	rt.inboundSettings = settings
+	rt.inboundHandler = handler
+	rt.inboundUsers = clonePanelUsers(users)
 	logInfo("SSPanel INFO: previous inbound restored, node_id=", rt.nodeID, " listen=0.0.0.0:", settings.Port, " users=", len(users))
 	return nil
 }
@@ -718,13 +1027,18 @@ func (rt *nodeRuntime) disableInbound(reason string) error {
 	rt.app.releasePort(rt.nodeID)
 	rt.inboundSignature = ""
 	rt.inboundSettings = vmessNodeSettings{}
+	rt.inboundHandler = nil
 	rt.inboundUsers = nil
 	rt.cachedUsers = nil
 	rt.userListSignature = ""
 	rt.access.Lock()
 	rt.users = make(map[int]panelUser)
 	rt.retiringUsers = make(map[int]panelUser)
+	rt.retiringIdle = make(map[int]int)
+	rt.idleTrafficCounters = make(map[int]int)
 	rt.disconnected = make(map[int]map[string]struct{})
+	rt.forbiddenIPs = make(map[int]map[string]struct{})
+	rt.forbiddenPort = make(map[int][]portRange)
 	rt.access.Unlock()
 	logInfo("SSPanel INFO: inbound disabled, node_id=", rt.nodeID, " reason=", reason)
 	return nil
@@ -740,6 +1054,8 @@ func (rt *nodeRuntime) collectTraffic(node panelNode, users []panelUser) (map[in
 	totalD := int64(0)
 	updated := make(map[int]trafficPair, len(users))
 	deltas := make([]trafficDelta, 0, 128)
+	idleCounterCandidates := make([]panelUser, 0, 16)
+	idleCounterResets := make([]int, 0, 16)
 	var activeTraffic map[int]struct{}
 	trackRetiringTraffic := len(rt.retiringUsers) > 0
 
@@ -748,17 +1064,25 @@ func (rt *nodeRuntime) collectTraffic(node panelNode, users []panelUser) (map[in
 			Uplink:   counterValue(a.statsManager, user.UplinkCounterName),
 			Downlink: counterValue(a.statsManager, user.DownlinkCounterName),
 		}
+		hasCounters := trafficCountersExist(a.statsManager, user)
 		last := rt.lastTraffic[user.ID]
 		deltaU := current.Uplink - last.Uplink
 		deltaD := current.Downlink - last.Downlink
 		if deltaU < 0 || deltaD < 0 {
 			deltaU = 0
 			deltaD = 0
+			idleCounterResets = append(idleCounterResets, user.ID)
 		}
 		updated[user.ID] = current
 		if deltaU == 0 && deltaD == 0 {
+			if hasCounters && rt.activeConnectionCount(user.ID) == 0 && !rt.isRetiringUser(user.ID) {
+				idleCounterCandidates = append(idleCounterCandidates, user)
+			} else {
+				idleCounterResets = append(idleCounterResets, user.ID)
+			}
 			continue
 		}
+		idleCounterResets = append(idleCounterResets, user.ID)
 		if trackRetiringTraffic {
 			if activeTraffic == nil {
 				activeTraffic = make(map[int]struct{})
@@ -783,7 +1107,8 @@ func (rt *nodeRuntime) collectTraffic(node panelNode, users []panelUser) (map[in
 		for userID, traffic := range updated {
 			rt.lastTraffic[userID] = traffic
 		}
-		return activeTraffic, trafficReportStats{}, nil
+		idleCandidates := rt.observeIdleTrafficCounters(idleCounterCandidates, idleCounterResets)
+		return activeTraffic, trafficReportStats{IdleCounterUnregisterCandidates: idleCandidates}, nil
 	}
 
 	ctx, cancel := context.WithTimeout(a.ctx, dbOperationTimeout)
@@ -820,11 +1145,13 @@ func (rt *nodeRuntime) collectTraffic(node panelNode, users []panelUser) (map[in
 	for userID, traffic := range updated {
 		rt.lastTraffic[userID] = traffic
 	}
+	idleCandidates := rt.observeIdleTrafficCounters(idleCounterCandidates, idleCounterResets)
 	return activeTraffic, trafficReportStats{
-		Users:              len(deltas),
-		RawU:               totalU,
-		RawD:               totalD,
-		NodeBandwidthDelta: totalU + totalD,
+		Users:                           len(deltas),
+		RawU:                            totalU,
+		RawD:                            totalD,
+		NodeBandwidthDelta:              totalU + totalD,
+		IdleCounterUnregisterCandidates: idleCandidates,
 	}, nil
 }
 
@@ -866,6 +1193,38 @@ func (rt *nodeRuntime) aliveUserCount() int {
 	return count
 }
 
+func (rt *nodeRuntime) aliveIPPendingCounts() (int, int) {
+	rt.access.RLock()
+	defer rt.access.RUnlock()
+	records := 0
+	for _, ips := range rt.aliveIPs {
+		records += len(ips)
+	}
+	return len(rt.aliveIPs), records
+}
+
+func (rt *nodeRuntime) aliveIPRecordCountLocked() int {
+	records := 0
+	for _, ips := range rt.aliveIPs {
+		records += len(ips)
+	}
+	return records
+}
+
+func (rt *nodeRuntime) runtimeMapCounts() (int, int, int, int, int, int, int) {
+	rt.access.RLock()
+	defer rt.access.RUnlock()
+	activeUsers := 0
+	activeConnections := 0
+	for _, count := range rt.activeConns {
+		if count > 0 {
+			activeUsers++
+			activeConnections += count
+		}
+	}
+	return len(rt.retiringUsers), len(rt.lastTraffic), len(rt.idleTrafficCounters), len(rt.disconnected), len(rt.blockedIPs), activeUsers, activeConnections
+}
+
 func (rt *nodeRuntime) uploadAliveIP(alive map[int]map[string]struct{}) (int, error) {
 	a := rt.app
 	if len(alive) == 0 {
@@ -904,6 +1263,247 @@ func (rt *nodeRuntime) uploadAliveIP(alive map[int]map[string]struct{}) (int, er
 	return totalRecords, nil
 }
 
+func (rt *nodeRuntime) syncBlockIPs(now time.Time) error {
+	a := rt.app
+	since := rt.lastBlockIPSync
+	nowUnix := now.Unix()
+	if since == 0 {
+		since = nowUnix - blockIPRetentionSeconds
+		if since < 0 {
+			since = 0
+		}
+	}
+	ctx, cancel := context.WithTimeout(a.ctx, dbOperationTimeout)
+	defer cancel()
+
+	rows, err := a.db.QueryContext(ctx, "SELECT ip, datetime FROM blockip WHERE nodeid = ? AND datetime > ? ORDER BY datetime DESC LIMIT ?", rt.nodeID, since, blockIPQueryLimit)
+	if err != nil {
+		return err
+	}
+	added := make([]string, 0, 16)
+	addedTimes := make(map[string]int64, 16)
+	maxSeen := since
+	for rows.Next() {
+		var ip string
+		var ts int64
+		if err := rows.Scan(&ip, &ts); err != nil {
+			rows.Close()
+			return err
+		}
+		ip = normalizeRuleToken(ip)
+		if ip != "" {
+			added = append(added, ip)
+			addedTimes[ip] = ts
+		}
+		if ts > maxSeen {
+			maxSeen = ts
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	if len(added) >= blockIPQueryLimit {
+		logInfo("SSPanel INFO: block ip query hit limit, node_id=", rt.nodeID, " limit=", blockIPQueryLimit)
+	}
+
+	rows, err = a.db.QueryContext(ctx, "SELECT ip, datetime FROM unblockip WHERE datetime > ? ORDER BY datetime DESC LIMIT ?", since, blockIPQueryLimit)
+	if err != nil {
+		return err
+	}
+	removed := make([]string, 0, 16)
+	for rows.Next() {
+		var ip string
+		var ts int64
+		if err := rows.Scan(&ip, &ts); err != nil {
+			rows.Close()
+			return err
+		}
+		ip = normalizeRuleToken(ip)
+		if ip != "" {
+			removed = append(removed, ip)
+		}
+		if ts > maxSeen {
+			maxSeen = ts
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	rt.access.Lock()
+	if rt.blockedIPs == nil {
+		rt.blockedIPs = make(map[string]int64, len(added))
+	}
+	for _, ip := range added {
+		rt.blockedIPs[ip] = addedTimes[ip]
+	}
+	for _, ip := range removed {
+		delete(rt.blockedIPs, ip)
+	}
+	expired, capped := rt.pruneBlockedIPsLocked(nowUnix)
+	rt.lastBlockIPSync = maxSeen
+	blockedCount := len(rt.blockedIPs)
+	rt.access.Unlock()
+
+	if len(added) > 0 || len(removed) > 0 || expired > 0 || capped > 0 {
+		logInfo("SSPanel INFO: block ip sync completed, node_id=", rt.nodeID, " added=", len(added), " removed=", len(removed), " expired=", expired, " capped=", capped, " blocked_ips=", blockedCount, " sync_time=", nowUnix)
+	}
+	return nil
+}
+
+func (rt *nodeRuntime) pruneBlockedIPsLocked(now int64) (int, int) {
+	expired := 0
+	cutoff := now - blockIPRetentionSeconds
+	for ip, ts := range rt.blockedIPs {
+		if ts > 0 && ts < cutoff {
+			delete(rt.blockedIPs, ip)
+			expired++
+		}
+	}
+	overflow := len(rt.blockedIPs) - blockIPMaxEntries
+	if overflow <= 0 {
+		return expired, 0
+	}
+	items := make([]blockIPItem, 0, len(rt.blockedIPs))
+	for ip, ts := range rt.blockedIPs {
+		items = append(items, blockIPItem{IP: ip, Timestamp: ts})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].Timestamp < items[j].Timestamp
+	})
+	capped := 0
+	for _, item := range items {
+		if capped >= overflow {
+			break
+		}
+		delete(rt.blockedIPs, item.IP)
+		capped++
+	}
+	return expired, capped
+}
+
+func (rt *nodeRuntime) syncDetectRules() error {
+	a := rt.app
+	signature, err := a.loadDetectRuleSignature()
+	if err != nil {
+		return err
+	}
+	if signature == rt.detectSignature {
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(a.ctx, dbOperationTimeout)
+	defer cancel()
+	rows, err := a.db.QueryContext(ctx, "SELECT id, COALESCE(regex, '') FROM detect_list ORDER BY id ASC")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	rules := make([]detectRule, 0, 32)
+	for rows.Next() {
+		var rule detectRule
+		if err := rows.Scan(&rule.ID, &rule.Regexp); err != nil {
+			return err
+		}
+		pattern := strings.TrimSpace(rule.Regexp)
+		if pattern == "" {
+			continue
+		}
+		compiled, err := regexp.Compile(pattern)
+		if err != nil {
+			logWarning("SSPanel WARNING: invalid detect rule skipped, node_id="+strconv.Itoa(rt.nodeID)+" rule_id="+strconv.Itoa(rule.ID), err)
+			continue
+		}
+		rule.Pattern = compiled
+		rules = append(rules, rule)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	rt.access.Lock()
+	rt.detectRules = rules
+	rt.detectSignature = signature
+	rt.access.Unlock()
+	logInfo("SSPanel INFO: detect rules synced, node_id=", rt.nodeID, " rules=", len(rules))
+	return nil
+}
+
+func (a *App) loadDetectRuleSignature() (string, error) {
+	var count, idSum, crcSum string
+	ctx, cancel := context.WithTimeout(a.ctx, dbOperationTimeout)
+	defer cancel()
+	err := a.db.QueryRowContext(ctx, "SELECT CAST(COUNT(*) AS CHAR), CAST(COALESCE(SUM(id), 0) AS CHAR), CAST(COALESCE(SUM(CRC32(CONCAT_WS('#', id, COALESCE(regex, ''), COALESCE(type, 0)))), 0) AS CHAR) FROM detect_list").Scan(&count, &idSum, &crcSum)
+	if err != nil {
+		return "", err
+	}
+	return count + ":" + idSum + ":" + crcSum, nil
+}
+
+func (rt *nodeRuntime) uploadDetectLogs() error {
+	rt.access.Lock()
+	if len(rt.detectLogs) == 0 {
+		rt.access.Unlock()
+		return nil
+	}
+	logs := make([]detectLogKey, 0, len(rt.detectLogs))
+	for key := range rt.detectLogs {
+		logs = append(logs, key)
+	}
+	rt.detectLogs = make(map[detectLogKey]struct{}, len(logs))
+	rt.access.Unlock()
+
+	now := time.Now().Unix()
+	ctx, cancel := context.WithTimeout(rt.app.ctx, dbOperationTimeout)
+	defer cancel()
+	tx, err := rt.app.db.BeginTx(ctx, nil)
+	if err != nil {
+		rt.restoreDetectLogs(logs)
+		return err
+	}
+	defer tx.Rollback()
+
+	for start := 0; start < len(logs); start += reportBatchSize {
+		end := start + reportBatchSize
+		if end > len(logs) {
+			end = len(logs)
+		}
+		if err := insertDetectLogBatch(ctx, tx, rt.nodeID, now, logs[start:end]); err != nil {
+			rt.restoreDetectLogs(logs)
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		rt.restoreDetectLogs(logs)
+		return err
+	}
+	logInfo("SSPanel INFO: detect logs uploaded, node_id=", rt.nodeID, " logs=", len(logs))
+	return nil
+}
+
+func (rt *nodeRuntime) restoreDetectLogs(logs []detectLogKey) {
+	if len(logs) == 0 {
+		return
+	}
+	rt.access.Lock()
+	if rt.detectLogs == nil {
+		rt.detectLogs = make(map[detectLogKey]struct{}, len(logs))
+	}
+	for _, key := range logs {
+		if len(rt.detectLogs) >= detectLogMaxPending {
+			break
+		}
+		rt.detectLogs[key] = struct{}{}
+	}
+	rt.access.Unlock()
+}
+
 func (a *App) uploadOnlineLog(nodeID int, onlineUsers int) error {
 	now := time.Now().Unix()
 	ctx, cancel := context.WithTimeout(a.ctx, dbOperationTimeout)
@@ -935,23 +1535,38 @@ func (a *App) uploadNodeHeartbeat(nodeID int, now time.Time) error {
 func (rt *nodeRuntime) storeUsers(users []panelUser) {
 	userMap := make(map[int]panelUser, len(users))
 	disconnected := make(map[int]map[string]struct{})
+	forbiddenIPs := make(map[int]map[string]struct{})
+	forbiddenPorts := make(map[int][]portRange)
 	for _, user := range users {
 		userMap[user.ID] = compactTrafficUser(user)
 		blocked := parseIPList(user.DisconnectIP)
 		if len(blocked) > 0 {
 			disconnected[user.ID] = blocked
 		}
+		blockedTargets := parseIPList(user.ForbiddenIP)
+		if len(blockedTargets) > 0 {
+			forbiddenIPs[user.ID] = blockedTargets
+		}
+		blockedPorts := parsePortRanges(user.ForbiddenPort)
+		if len(blockedPorts) > 0 {
+			forbiddenPorts[user.ID] = blockedPorts
+		}
 	}
 	rt.access.Lock()
 	for userID, user := range rt.users {
 		if _, ok := userMap[userID]; !ok {
-			if _, hasTraffic := rt.lastTraffic[userID]; hasTraffic {
+			_, hasTraffic := rt.lastTraffic[userID]
+			if hasTraffic || trafficCountersExist(rt.app.statsManager, user) {
 				rt.retiringUsers[userID] = user
+				if _, ok := rt.retiringIdle[userID]; !ok {
+					rt.retiringIdle[userID] = 0
+				}
 			}
 		}
 	}
 	for userID := range userMap {
 		delete(rt.retiringUsers, userID)
+		delete(rt.retiringIdle, userID)
 	}
 	for userID := range rt.lastTraffic {
 		if _, ok := userMap[userID]; ok {
@@ -961,12 +1576,21 @@ func (rt *nodeRuntime) storeUsers(users []panelUser) {
 			continue
 		}
 		delete(rt.lastTraffic, userID)
+		delete(rt.idleTrafficCounters, userID)
 	}
 	if len(disconnected) == 0 {
 		disconnected = nil
 	}
+	if len(forbiddenIPs) == 0 {
+		forbiddenIPs = nil
+	}
+	if len(forbiddenPorts) == 0 {
+		forbiddenPorts = nil
+	}
 	rt.users = userMap
 	rt.disconnected = disconnected
+	rt.forbiddenIPs = forbiddenIPs
+	rt.forbiddenPort = forbiddenPorts
 	rt.access.Unlock()
 }
 
@@ -982,6 +1606,8 @@ func (rt *nodeRuntime) compactCachedUsers() {
 	for i := range rt.cachedUsers {
 		rt.cachedUsers[i].Passwd = ""
 		rt.cachedUsers[i].DisconnectIP = ""
+		rt.cachedUsers[i].ForbiddenIP = ""
+		rt.cachedUsers[i].ForbiddenPort = ""
 	}
 }
 
@@ -1006,14 +1632,93 @@ func (rt *nodeRuntime) trafficUsers(users []panelUser) []panelUser {
 	return merged
 }
 
-func (rt *nodeRuntime) pruneRetiringUsers(activeTraffic map[int]struct{}) {
+func (rt *nodeRuntime) pruneRetiringUsers(activeTraffic map[int]struct{}) int {
+	unregistered := 0
 	for userID := range rt.retiringUsers {
 		if _, active := activeTraffic[userID]; active {
+			rt.retiringIdle[userID] = 0
 			continue
 		}
+		rt.retiringIdle[userID]++
+		if rt.retiringIdle[userID] < retiringTrafficGraceReports {
+			continue
+		}
+		if rt.activeConnectionCount(userID) > 0 {
+			rt.retiringIdle[userID] = retiringTrafficGraceReports
+			continue
+		}
+		unregistered += rt.unregisterTrafficCounters(rt.retiringUsers[userID])
 		delete(rt.retiringUsers, userID)
+		delete(rt.retiringIdle, userID)
 		delete(rt.lastTraffic, userID)
 	}
+	return unregistered
+}
+
+func (rt *nodeRuntime) activeConnectionCount(userID int) int {
+	rt.access.RLock()
+	count := rt.activeConns[userID]
+	rt.access.RUnlock()
+	return count
+}
+
+func (rt *nodeRuntime) isRetiringUser(userID int) bool {
+	_, ok := rt.retiringUsers[userID]
+	return ok
+}
+
+func (rt *nodeRuntime) observeIdleTrafficCounters(candidates []panelUser, resetIDs []int) int {
+	if rt.app.statsManager == nil {
+		return 0
+	}
+	for _, userID := range resetIDs {
+		delete(rt.idleTrafficCounters, userID)
+	}
+	wouldUnregister := 0
+	for _, user := range candidates {
+		if rt.activeConnectionCount(user.ID) > 0 || rt.isRetiringUser(user.ID) {
+			delete(rt.idleTrafficCounters, user.ID)
+			continue
+		}
+		current := trafficPair{
+			Uplink:   counterValue(rt.app.statsManager, user.UplinkCounterName),
+			Downlink: counterValue(rt.app.statsManager, user.DownlinkCounterName),
+		}
+		last := rt.lastTraffic[user.ID]
+		if current != last {
+			delete(rt.idleTrafficCounters, user.ID)
+			continue
+		}
+		rt.idleTrafficCounters[user.ID]++
+		if rt.idleTrafficCounters[user.ID] < idleTrafficCounterGraceReports {
+			continue
+		}
+		wouldUnregister++
+	}
+	return wouldUnregister
+}
+
+func (rt *nodeRuntime) unregisterTrafficCounters(user panelUser) int {
+	if rt.app.statsManager == nil {
+		return 0
+	}
+	removed := 0
+	for _, name := range []string{user.UplinkCounterName, user.DownlinkCounterName} {
+		if name == "" || rt.app.statsManager.GetCounter(name) == nil {
+			continue
+		}
+		if err := rt.app.statsManager.UnregisterCounter(name); err == nil {
+			removed++
+		}
+	}
+	return removed
+}
+
+func trafficCountersExist(manager featureStats.Manager, user panelUser) bool {
+	if manager == nil {
+		return false
+	}
+	return manager.GetCounter(user.UplinkCounterName) != nil || manager.GetCounter(user.DownlinkCounterName) != nil
 }
 
 func parseVMessNodeServer(server string) (vmessNodeSettings, error) {
@@ -1131,6 +1836,161 @@ func counterValue(manager featureStats.Manager, name string) int64 {
 	return counter.Value()
 }
 
+type statsCounterVisitor interface {
+	VisitCounters(func(string, featureStats.Counter) bool)
+}
+
+func (a *App) statsCounterCounts() (int, int) {
+	visitor, ok := a.statsManager.(statsCounterVisitor)
+	if !ok {
+		return -1, -1
+	}
+	total := 0
+	userCounters := 0
+	visitor.VisitCounters(func(name string, _ featureStats.Counter) bool {
+		total++
+		if strings.HasPrefix(name, "user>>>") {
+			userCounters++
+		}
+		return true
+	})
+	return total, userCounters
+}
+
+type procStatusMemory struct {
+	VmRSS     int64
+	VmHWM     int64
+	VmSize    int64
+	VmData    int64
+	VmSwap    int64
+	Threads   int64
+	Available bool
+}
+
+func readProcStatusMemory() procStatusMemory {
+	data, err := ioutil.ReadFile("/proc/self/status")
+	if err != nil {
+		return procStatusMemory{}
+	}
+	result := procStatusMemory{Available: true}
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		value, err := strconv.ParseInt(fields[1], 10, 64)
+		if err != nil {
+			continue
+		}
+		switch strings.TrimSuffix(fields[0], ":") {
+		case "VmRSS":
+			result.VmRSS = value
+		case "VmHWM":
+			result.VmHWM = value
+		case "VmSize":
+			result.VmSize = value
+		case "VmData":
+			result.VmData = value
+		case "VmSwap":
+			result.VmSwap = value
+		case "Threads":
+			result.Threads = value
+		}
+	}
+	return result
+}
+
+func (a *App) logMemoryDiagnostics(now time.Time) {
+	if !reportDue(a.lastMemoryReport, a.config.GetMemoryReportInterval(), now) {
+		return
+	}
+	a.lastMemoryReport = now
+
+	debug.FreeOSMemory()
+
+	var mem runtime.MemStats
+	runtime.ReadMemStats(&mem)
+	procMem := readProcStatusMemory()
+	statsCounters, statsUserCounters := a.statsCounterCounts()
+
+	totalAliveUsers := 0
+	totalAliveRecords := 0
+	totalRetiringUsers := 0
+	totalTrafficCursors := 0
+	totalIdleTrafficCounterUsers := 0
+	totalDisconnectedUsers := 0
+	totalBlockedIPs := 0
+	totalActiveUsers := 0
+	totalActiveConnections := 0
+	totalCachedUsers := 0
+	totalInboundUsers := 0
+	totalInboundRebuilds := int64(0)
+	totalInboundUserUpdates := int64(0)
+	totalInboundUsersAdded := int64(0)
+	totalInboundUsersRemoved := int64(0)
+	totalInboundUsersChanged := int64(0)
+
+	for _, nodeID := range a.nodeOrder {
+		rt := a.nodes[nodeID]
+		if rt == nil {
+			continue
+		}
+		aliveUsers, aliveRecords := rt.aliveIPPendingCounts()
+		retiringUsers, trafficCursors, idleTrafficCounterUsers, disconnectedUsers, blockedIPs, activeUsers, activeConnections := rt.runtimeMapCounts()
+		totalAliveUsers += aliveUsers
+		totalAliveRecords += aliveRecords
+		totalRetiringUsers += retiringUsers
+		totalTrafficCursors += trafficCursors
+		totalIdleTrafficCounterUsers += idleTrafficCounterUsers
+		totalDisconnectedUsers += disconnectedUsers
+		totalBlockedIPs += blockedIPs
+		totalActiveUsers += activeUsers
+		totalActiveConnections += activeConnections
+		totalCachedUsers += len(rt.cachedUsers)
+		totalInboundUsers += len(rt.inboundUsers)
+		totalInboundRebuilds += rt.inboundRebuilds
+		totalInboundUserUpdates += rt.inboundUserUpdates
+		totalInboundUsersAdded += rt.inboundUsersAdded
+		totalInboundUsersRemoved += rt.inboundUsersRemoved
+		totalInboundUsersChanged += rt.inboundUsersChanged
+	}
+
+	logInfo("SSPanel INFO: memory diagnostics",
+		" alloc=", mem.Alloc,
+		" heap_alloc=", mem.HeapAlloc,
+		" heap_inuse=", mem.HeapInuse,
+		" heap_idle=", mem.HeapIdle,
+		" heap_released=", mem.HeapReleased,
+		" sys=", mem.Sys,
+		" num_gc=", mem.NumGC,
+		" goroutines=", runtime.NumGoroutine(),
+		" proc_status_available=", procMem.Available,
+		" vm_rss_kb=", procMem.VmRSS,
+		" vm_hwm_kb=", procMem.VmHWM,
+		" vm_size_kb=", procMem.VmSize,
+		" vm_data_kb=", procMem.VmData,
+		" vm_swap_kb=", procMem.VmSwap,
+		" proc_threads=", procMem.Threads,
+		" stats_counters_total=", statsCounters,
+		" stats_user_counters=", statsUserCounters,
+		" alive_ip_pending_users=", totalAliveUsers,
+		" alive_ip_pending_records=", totalAliveRecords,
+		" retiring_users=", totalRetiringUsers,
+		" last_traffic_cursors=", totalTrafficCursors,
+		" idle_traffic_counter_users=", totalIdleTrafficCounterUsers,
+		" disconnected_users=", totalDisconnectedUsers,
+		" blocked_ips=", totalBlockedIPs,
+		" active_users=", totalActiveUsers,
+		" active_connections=", totalActiveConnections,
+		" cached_users=", totalCachedUsers,
+		" inbound_users=", totalInboundUsers,
+		" inbound_rebuilds=", totalInboundRebuilds,
+		" inbound_user_updates=", totalInboundUserUpdates,
+		" inbound_users_added=", totalInboundUsersAdded,
+		" inbound_users_removed=", totalInboundUsersRemoved,
+		" inbound_users_changed=", totalInboundUsersChanged)
+}
+
 func parseIPList(raw string) map[string]struct{} {
 	if strings.TrimSpace(raw) == "" {
 		return nil
@@ -1139,7 +1999,7 @@ func parseIPList(raw string) map[string]struct{} {
 	for _, item := range strings.FieldsFunc(raw, func(r rune) bool {
 		return r == ',' || r == '\n' || r == '\r' || r == '\t' || r == ' '
 	}) {
-		item = strings.TrimSpace(item)
+		item = normalizeRuleToken(item)
 		if item != "" {
 			if result == nil {
 				result = make(map[string]struct{})
@@ -1148,6 +2008,45 @@ func parseIPList(raw string) map[string]struct{} {
 		}
 	}
 	return result
+}
+
+func parsePortRanges(raw string) []portRange {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var result []portRange
+	for _, item := range strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == '\n' || r == '\r' || r == '\t' || r == ' '
+	}) {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		parts := strings.SplitN(item, "-", 2)
+		from, err := strconv.ParseUint(strings.TrimSpace(parts[0]), 10, 16)
+		if err != nil {
+			continue
+		}
+		to := from
+		if len(parts) == 2 {
+			parsedTo, err := strconv.ParseUint(strings.TrimSpace(parts[1]), 10, 16)
+			if err != nil {
+				continue
+			}
+			to = parsedTo
+		}
+		if from > to {
+			from, to = to, from
+		}
+		result = append(result, portRange{From: uint16(from), To: uint16(to)})
+	}
+	return result
+}
+
+func normalizeRuleToken(raw string) string {
+	token := strings.TrimSpace(raw)
+	token = strings.Trim(token, "[]")
+	return strings.ToLower(token)
 }
 
 func parseDecimalInt(value sql.NullString) (int, error) {
@@ -1229,6 +2128,25 @@ func insertAliveIPBatch(ctx context.Context, tx *sql.Tx, nodeID int, now int64, 
 		}
 		query.WriteString("(?, ?, ?, ?)")
 		args = append(args, nodeID, record.UserID, record.IP, now)
+	}
+	_, err := tx.ExecContext(ctx, query.String(), args...)
+	return err
+}
+
+func insertDetectLogBatch(ctx context.Context, tx *sql.Tx, nodeID int, now int64, logs []detectLogKey) error {
+	if len(logs) == 0 {
+		return nil
+	}
+	args := make([]interface{}, 0, len(logs)*4)
+	var query strings.Builder
+	query.Grow(64 + len(logs)*16)
+	query.WriteString("INSERT INTO detect_log (user_id, list_id, datetime, node_id) VALUES ")
+	for i, item := range logs {
+		if i > 0 {
+			query.WriteByte(',')
+		}
+		query.WriteString("(?, ?, ?, ?)")
+		args = append(args, item.UserID, item.ListID, now, nodeID)
 	}
 	_, err := tx.ExecContext(ctx, query.String(), args...)
 	return err

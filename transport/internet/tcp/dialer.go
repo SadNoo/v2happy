@@ -15,7 +15,7 @@ import (
 
 // Dial dials a new TCP connection to the given destination.
 func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (internet.Connection, error) {
-	newError("dialing TCP to ", dest).WriteToLog(session.ExportIDToError(ctx))
+	newError("dialing TCP to ", dest).AtDebug().WriteToLog(session.ExportIDToError(ctx))
 	conn, err := internet.DialSystem(ctx, dest, streamSettings.SocketSettings)
 	if err != nil {
 		return nil, err
