@@ -191,9 +191,11 @@ func (v *TimedUserValidator) Remove(email string) bool {
 
 	email = strings.ToLower(email)
 	idx := -1
+	var removedUser *user
 	for i, u := range v.users {
 		if strings.EqualFold(u.user.Email, email) {
 			idx = i
+			removedUser = u
 			var cmdkeyfl [16]byte
 			copy(cmdkeyfl[:], u.user.Account.(*MemoryAccount).ID.CmdKey())
 			v.aeadDecoderHolder.RemoveUser(cmdkeyfl)
@@ -208,6 +210,11 @@ func (v *TimedUserValidator) Remove(email string) bool {
 	v.users[idx] = v.users[ulen-1]
 	v.users[ulen-1] = nil
 	v.users = v.users[:ulen-1]
+	for key, pair := range v.userHash {
+		if pair.user == removedUser {
+			delete(v.userHash, key)
+		}
+	}
 
 	return true
 }

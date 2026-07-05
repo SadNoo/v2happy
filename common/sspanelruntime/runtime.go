@@ -11,6 +11,19 @@ type Hook interface {
 	ShouldReject(email string, ip string) bool
 }
 
+type sourceRejectHook interface {
+	RejectSourceIP(email string, ip string) string
+}
+
+type destinationRejectHook interface {
+	RejectDestination(email string, address string, port uint16) string
+}
+
+type connectionHook interface {
+	RecordConnectionOpen(email string)
+	RecordConnectionClose(email string)
+}
+
 var (
 	access     sync.RWMutex
 	activeHook Hook
@@ -44,18 +57,66 @@ func RecordAliveIP(email string, remoteAddr string) {
 	hook.RecordAliveIP(email, ip)
 }
 
-func ShouldReject(email string, remoteAddr string) bool {
+func RecordConnectionOpen(email string) {
 	access.RLock()
 	hook := activeHook
 	access.RUnlock()
 	if hook == nil {
-		return false
+		return
+	}
+	if connHook, ok := hook.(connectionHook); ok {
+		connHook.RecordConnectionOpen(email)
+	}
+}
+
+func RecordConnectionClose(email string) {
+	access.RLock()
+	hook := activeHook
+	access.RUnlock()
+	if hook == nil {
+		return
+	}
+	if connHook, ok := hook.(connectionHook); ok {
+		connHook.RecordConnectionClose(email)
+	}
+}
+
+func ShouldReject(email string, remoteAddr string) bool {
+	return RejectSourceReason(email, remoteAddr) != ""
+}
+
+func RejectSourceReason(email string, remoteAddr string) string {
+	access.RLock()
+	hook := activeHook
+	access.RUnlock()
+	if hook == nil {
+		return ""
 	}
 	ip := remoteIP(remoteAddr)
 	if ip == "" {
-		return false
+		return ""
 	}
-	return hook.ShouldReject(email, ip)
+	if reasonHook, ok := hook.(sourceRejectHook); ok {
+		return reasonHook.RejectSourceIP(email, ip)
+	}
+	if hook.ShouldReject(email, ip) {
+		return "disconnect_ip"
+	}
+	return ""
+}
+
+func RejectDestinationReason(email string, address string, port uint16) string {
+	access.RLock()
+	hook := activeHook
+	access.RUnlock()
+	if hook == nil {
+		return ""
+	}
+	reasonHook, ok := hook.(destinationRejectHook)
+	if !ok {
+		return ""
+	}
+	return reasonHook.RejectDestination(email, address, port)
 }
 
 func remoteIP(remoteAddr string) string {

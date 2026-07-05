@@ -528,11 +528,21 @@ func (c *Config) Build() (*core.Config, error) {
 
 	policyConfig := c.Policy
 	if policyConfig == nil && c.SSPanel != nil {
+		handshake := uint32(4)
+		connIdle := uint32(120)
+		uplinkOnly := uint32(2)
+		downlinkOnly := uint32(5)
+		bufferSize := int32(16)
 		policyConfig = &PolicyConfig{
 			Levels: map[uint32]*Policy{
 				0: &Policy{
+					Handshake:         &handshake,
+					ConnectionIdle:    &connIdle,
+					UplinkOnly:        &uplinkOnly,
+					DownlinkOnly:      &downlinkOnly,
 					StatsUserUplink:   true,
 					StatsUserDownlink: true,
+					BufferSize:        &bufferSize,
 				},
 			},
 		}

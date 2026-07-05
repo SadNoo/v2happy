@@ -250,17 +250,31 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection i
 		return newError("client is using insecure encryption: ", request.Security)
 	}
 
-	if sspanelruntime.ShouldReject(request.User.Email, connection.RemoteAddr().String()) {
+	if rejectReason := sspanelruntime.RejectSourceReason(request.User.Email, connection.RemoteAddr().String()); rejectReason != "" {
 		log.Record(&log.AccessMessage{
 			From:   connection.RemoteAddr(),
 			To:     "",
 			Status: log.AccessRejected,
-			Reason: "Rejected by SSPanel disconnect_ip",
+			Reason: "Rejected by SSPanel " + rejectReason,
 			Email:  request.User.Email,
 		})
-		return newError("client rejected by SSPanel disconnect_ip: ", request.User.Email).AtInfo()
+		return newError("client rejected by SSPanel ", rejectReason, ": ", request.User.Email).AtInfo()
 	}
 	sspanelruntime.RecordAliveIP(request.User.Email, connection.RemoteAddr().String())
+
+	if rejectReason := sspanelruntime.RejectDestinationReason(request.User.Email, request.Destination().Address.String(), request.Destination().Port.Value()); rejectReason != "" {
+		log.Record(&log.AccessMessage{
+			From:   connection.RemoteAddr(),
+			To:     request.Destination(),
+			Status: log.AccessRejected,
+			Reason: "Rejected by SSPanel " + rejectReason,
+			Email:  request.User.Email,
+		})
+		return newError("destination rejected by SSPanel ", rejectReason, ": ", request.User.Email, " -> ", request.Destination()).AtInfo()
+	}
+
+	sspanelruntime.RecordConnectionOpen(request.User.Email)
+	defer sspanelruntime.RecordConnectionClose(request.User.Email)
 
 	if request.Command != protocol.RequestCommandMux {
 		ctx = log.ContextWithAccessMessage(ctx, &log.AccessMessage{
@@ -272,7 +286,7 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection i
 		})
 	}
 
-	newError("received request for ", request.Destination()).WriteToLog(session.ExportIDToError(ctx))
+	newError("received request for ", request.Destination()).AtDebug().WriteToLog(session.ExportIDToError(ctx))
 
 	if err := connection.SetReadDeadline(time.Time{}); err != nil {
 		newError("unable to set back read deadline").Base(err).WriteToLog(session.ExportIDToError(ctx))
@@ -321,7 +335,7 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection i
 	if err := task.Run(ctx, requestDonePost, responseDone); err != nil {
 		common.Interrupt(link.Reader)
 		common.Interrupt(link.Writer)
-		return newError("connection ends").Base(err)
+		return newError("connection ends").Base(err).AtDebug()
 	}
 
 	return nil
