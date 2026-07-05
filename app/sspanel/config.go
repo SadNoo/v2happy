@@ -73,6 +73,7 @@ type Config struct {
 	NodeReportSec      uint32       `protobuf:"varint,21,opt,name=node_report_sec,json=nodeReportSec,proto3" json:"node_report_sec,omitempty"`
 	OnlineReportSec    uint32       `protobuf:"varint,22,opt,name=online_report_sec,json=onlineReportSec,proto3" json:"online_report_sec,omitempty"`
 	NodeIds            []uint32     `protobuf:"varint,23,rep,packed,name=node_ids,json=nodeIds,proto3" json:"node_ids,omitempty"`
+	MemoryReportSec    uint32       `protobuf:"varint,24,opt,name=memory_report_sec,json=memoryReportSec,proto3" json:"memory_report_sec,omitempty"`
 }
 
 func (c *Config) Reset()         { *c = Config{} }
@@ -146,6 +147,13 @@ func (c *Config) GetOnlineReportInterval() uint32 {
 		return c.OnlineReportSec
 	}
 	return c.GetCheckRate()
+}
+
+func (c *Config) GetMemoryReportInterval() uint32 {
+	if c != nil && c.MemoryReportSec > 0 {
+		return c.MemoryReportSec
+	}
+	return 60
 }
 
 func init() {
