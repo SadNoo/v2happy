@@ -75,6 +75,9 @@ node_report_sec="$(number_or_default "${NODE_REPORT_SEC:-${nodeReportSec:-60}}" 
 online_report_sec="$(number_or_default "${ONLINE_REPORT_SEC:-${onlineReportSec:-60}}" "60")"
 memory_report_sec="$(number_or_default "${MEMORY_REPORT_SEC:-${memoryReportSec:-60}}" "60")"
 cache_duration_sec="$(number_or_default "${CACHE_DURATION_SEC:-${cache_duration_sec:-0}}" "0")"
+detect_rule_max_count="$(number_or_default "${DETECT_RULE_MAX_COUNT:-${detectRuleMaxCount:-1000}}" "1000")"
+detect_rule_max_length="$(number_or_default "${DETECT_RULE_MAX_LENGTH:-${detectRuleMaxLength:-2048}}" "2048")"
+force_memory_release="$(bool_or_false "${FORCE_MEMORY_RELEASE:-${forceMemoryRelease:-0}}")"
 
 loglevel="${LOGLEVEL:-${loglevel:-info}}"
 access_log="${ACCESS_LOG:-none}"
@@ -117,7 +120,10 @@ cat > "$config_path" <<EOF
     "aliveIpReportSec": $alive_ip_report_sec,
     "nodeReportSec": $node_report_sec,
     "onlineReportSec": $online_report_sec,
-    "memoryReportSec": $memory_report_sec
+    "memoryReportSec": $memory_report_sec,
+    "detectRuleMaxCount": $detect_rule_max_count,
+    "detectRuleMaxLength": $detect_rule_max_length,
+    "forceMemoryRelease": $force_memory_release
   },
   "outbounds": [
     {
@@ -129,7 +135,13 @@ cat > "$config_path" <<EOF
 EOF
 
 if [ "${PRINT_CONFIG:-0}" = "1" ]; then
-  sed 's/"password": ".*"/"password": "***"/' "$config_path"
+  sed \
+    -e 's/"password": "[^"]*"/"password": "***"/g' \
+    -e 's/"panelKey": "[^"]*"/"panelKey": "***"/g' \
+    -e 's/"cf_key": "[^"]*"/"cf_key": "***"/g' \
+    -e 's/"ali_key": "[^"]*"/"ali_key": "***"/g' \
+    -e 's/"ali_secret": "[^"]*"/"ali_secret": "***"/g' \
+    "$config_path"
 fi
 
 exec /usr/local/bin/v2happy -config="$config_path" "$@"

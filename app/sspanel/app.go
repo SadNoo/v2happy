@@ -21,7 +21,7 @@ import (
 	"sync"
 	"time"
 
-	_ "github.com/go-sql-driver/mysql"
+	"github.com/go-sql-driver/mysql"
 
 	"v2ray.com/core"
 	"v2ray.com/core/app/proxyman"
@@ -46,6 +46,7 @@ const dbOperationTimeout = 15 * time.Second
 const retiringTrafficGraceReports = 5
 const detectLogMaxPending = 10000
 const blockIPRetentionSeconds = 3600
+const blockIPSyncOverlapSeconds = 2
 const blockIPMaxEntries = 20000
 const blockIPQueryLimit = 50000
 const aliveIPPerUserMax = 8
@@ -488,9 +489,21 @@ func (a *App) nodeByUserEmail(email string) (*nodeRuntime, int, bool) {
 }
 
 func (a *App) mysqlDSN() string {
-	mysql := a.config.GetMySQL()
-	return fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?charset=utf8mb4&parseTime=true&loc=Local&timeout=10s&readTimeout=15s&writeTimeout=15s",
-		mysql.GetUser(), mysql.GetPassword(), mysql.GetHost(), mysql.GetPort(), mysql.GetDBName())
+	cfg := a.config.GetMySQL()
+	return (&mysql.Config{
+		User:                 cfg.GetUser(),
+		Passwd:               cfg.GetPassword(),
+		Net:                  "tcp",
+		Addr:                 fmt.Sprintf("%s:%d", cfg.GetHost(), cfg.GetPort()),
+		DBName:               cfg.GetDBName(),
+		Params:               map[string]string{"charset": "utf8mb4"},
+		Loc:                  time.Local,
+		ParseTime:            true,
+		Timeout:              10 * time.Second,
+		ReadTimeout:          15 * time.Second,
+		WriteTimeout:         15 * time.Second,
+		AllowNativePasswords: true,
+	}).FormatDSN()
 }
 
 func (a *App) claimPort(nodeID int, port int) error {
@@ -1253,10 +1266,16 @@ func (rt *nodeRuntime) syncBlockIPs(now time.Time) error {
 			since = 0
 		}
 	}
+	querySince := since
+	if querySince > blockIPSyncOverlapSeconds {
+		querySince -= blockIPSyncOverlapSeconds
+	} else {
+		querySince = 0
+	}
 	ctx, cancel := context.WithTimeout(a.ctx, dbOperationTimeout)
 	defer cancel()
 
-	rows, err := a.db.QueryContext(ctx, "SELECT ip, datetime FROM blockip WHERE nodeid = ? AND datetime > ? ORDER BY datetime DESC LIMIT ?", rt.nodeID, since, blockIPQueryLimit)
+	rows, err := a.db.QueryContext(ctx, "SELECT ip, datetime FROM blockip WHERE nodeid = ? AND datetime > ? ORDER BY datetime DESC LIMIT ?", rt.nodeID, querySince, blockIPQueryLimit)
 	if err != nil {
 		return err
 	}
@@ -1289,7 +1308,7 @@ func (rt *nodeRuntime) syncBlockIPs(now time.Time) error {
 		logInfo("SSPanel INFO: block ip query hit limit, node_id=", rt.nodeID, " limit=", blockIPQueryLimit)
 	}
 
-	rows, err = a.db.QueryContext(ctx, "SELECT ip, datetime FROM unblockip WHERE datetime > ? ORDER BY datetime DESC LIMIT ?", since, blockIPQueryLimit)
+	rows, err = a.db.QueryContext(ctx, "SELECT ip, datetime FROM unblockip WHERE datetime > ? ORDER BY datetime DESC LIMIT ?", querySince, blockIPQueryLimit)
 	if err != nil {
 		return err
 	}
@@ -1315,6 +1334,10 @@ func (rt *nodeRuntime) syncBlockIPs(now time.Time) error {
 	}
 	rows.Close()
 
+	if len(removed) >= blockIPQueryLimit {
+		logInfo("SSPanel INFO: unblock ip query hit limit, node_id=", rt.nodeID, " limit=", blockIPQueryLimit)
+	}
+
 	rt.access.Lock()
 	if rt.blockedIPs == nil {
 		rt.blockedIPs = make(map[string]int64, len(added))
@@ -1331,7 +1354,7 @@ func (rt *nodeRuntime) syncBlockIPs(now time.Time) error {
 	rt.access.Unlock()
 
 	if len(added) > 0 || len(removed) > 0 || expired > 0 || capped > 0 {
-		logInfo("SSPanel INFO: block ip sync completed, node_id=", rt.nodeID, " added=", len(added), " removed=", len(removed), " expired=", expired, " capped=", capped, " blocked_ips=", blockedCount, " sync_time=", nowUnix)
+		logInfo("SSPanel INFO: block ip sync completed, node_id=", rt.nodeID, " added=", len(added), " removed=", len(removed), " expired=", expired, " capped=", capped, " blocked_ips=", blockedCount, " sync_time=", nowUnix, " query_since=", querySince)
 	}
 	return nil
 }
@@ -1385,6 +1408,10 @@ func (rt *nodeRuntime) syncDetectRules() error {
 	}
 	defer rows.Close()
 
+	maxRuleCount := int(a.config.GetDetectRuleMaxCount())
+	maxRuleLength := int(a.config.GetDetectRuleMaxLength())
+	skippedByCount := 0
+	skippedByLength := 0
 	rules := make([]detectRule, 0, 32)
 	for rows.Next() {
 		var rule detectRule
@@ -1393,6 +1420,14 @@ func (rt *nodeRuntime) syncDetectRules() error {
 		}
 		pattern := strings.TrimSpace(rule.Regexp)
 		if pattern == "" {
+			continue
+		}
+		if maxRuleLength > 0 && len(pattern) > maxRuleLength {
+			skippedByLength++
+			continue
+		}
+		if maxRuleCount > 0 && len(rules) >= maxRuleCount {
+			skippedByCount++
 			continue
 		}
 		compiled, err := regexp.Compile(pattern)
@@ -1411,7 +1446,7 @@ func (rt *nodeRuntime) syncDetectRules() error {
 	rt.detectRules = rules
 	rt.detectSignature = signature
 	rt.access.Unlock()
-	logInfo("SSPanel INFO: detect rules synced, node_id=", rt.nodeID, " rules=", len(rules))
+	logInfo("SSPanel INFO: detect rules synced, node_id=", rt.nodeID, " rules=", len(rules), " skipped_by_count=", skippedByCount, " skipped_by_length=", skippedByLength)
 	return nil
 }
 
@@ -1841,7 +1876,9 @@ func (a *App) logMemoryDiagnostics(now time.Time) {
 	}
 	a.lastMemoryReport = now
 
-	debug.FreeOSMemory()
+	if a.config.GetForceMemoryRelease() {
+		debug.FreeOSMemory()
+	}
 
 	var mem runtime.MemStats
 	runtime.ReadMemStats(&mem)

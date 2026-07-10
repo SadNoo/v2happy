@@ -91,6 +91,9 @@ type liteSSPanelConfig struct {
 	NodeReportSec      uint32                  `json:"nodeReportSec"`
 	OnlineReportSec    uint32                  `json:"onlineReportSec"`
 	MemoryReportSec    uint32                  `json:"memoryReportSec"`
+	DetectRuleMaxCount uint32                  `json:"detectRuleMaxCount"`
+	DetectRuleMaxLength uint32                 `json:"detectRuleMaxLength"`
+	ForceMemoryRelease bool                    `json:"forceMemoryRelease"`
 }
 
 type liteOutbound struct {
@@ -195,6 +198,9 @@ func (c *liteSSPanelConfig) build() *appsspanel.Config {
 		NodeReportSec:      c.NodeReportSec,
 		OnlineReportSec:    c.OnlineReportSec,
 		MemoryReportSec:    c.MemoryReportSec,
+		DetectRuleMaxCount: c.DetectRuleMaxCount,
+		DetectRuleMaxLength: c.DetectRuleMaxLength,
+		ForceMemoryRelease: c.ForceMemoryRelease,
 	}
 	if c.MySQL != nil {
 		config.MySQL = &appsspanel.MySQLConfig{

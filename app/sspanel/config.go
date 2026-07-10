@@ -74,6 +74,9 @@ type Config struct {
 	OnlineReportSec    uint32       `protobuf:"varint,22,opt,name=online_report_sec,json=onlineReportSec,proto3" json:"online_report_sec,omitempty"`
 	NodeIds            []uint32     `protobuf:"varint,23,rep,packed,name=node_ids,json=nodeIds,proto3" json:"node_ids,omitempty"`
 	MemoryReportSec    uint32       `protobuf:"varint,24,opt,name=memory_report_sec,json=memoryReportSec,proto3" json:"memory_report_sec,omitempty"`
+	DetectRuleMaxCount uint32       `protobuf:"varint,25,opt,name=detect_rule_max_count,json=detectRuleMaxCount,proto3" json:"detect_rule_max_count,omitempty"`
+	DetectRuleMaxLength uint32      `protobuf:"varint,26,opt,name=detect_rule_max_length,json=detectRuleMaxLength,proto3" json:"detect_rule_max_length,omitempty"`
+	ForceMemoryRelease bool         `protobuf:"varint,27,opt,name=force_memory_release,json=forceMemoryRelease,proto3" json:"force_memory_release,omitempty"`
 }
 
 func (c *Config) Reset()         { *c = Config{} }
@@ -154,6 +157,24 @@ func (c *Config) GetMemoryReportInterval() uint32 {
 		return c.MemoryReportSec
 	}
 	return 60
+}
+
+func (c *Config) GetDetectRuleMaxCount() uint32 {
+	if c != nil && c.DetectRuleMaxCount > 0 {
+		return c.DetectRuleMaxCount
+	}
+	return 1000
+}
+
+func (c *Config) GetDetectRuleMaxLength() uint32 {
+	if c != nil && c.DetectRuleMaxLength > 0 {
+		return c.DetectRuleMaxLength
+	}
+	return 2048
+}
+
+func (c *Config) GetForceMemoryRelease() bool {
+	return c != nil && c.ForceMemoryRelease
 }
 
 func init() {
