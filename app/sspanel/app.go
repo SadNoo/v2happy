@@ -7,11 +7,14 @@ package sspanel
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"hash/fnv"
 	"io/ioutil"
 	"math"
+	"net"
+	"os"
 	"regexp"
 	"runtime"
 	"runtime/debug"
@@ -53,6 +56,11 @@ const aliveIPPerUserMax = 8
 const aliveIPNodeMax = 20000
 
 var (
+	backendVersion = "development"
+	backendCommit  = "unknown"
+)
+
+var (
 	errNodeNotFound              = errors.New("sspanel node not found")
 	errNodeBandwidthLimitReached = errors.New("sspanel node bandwidth limit reached")
 )
@@ -74,6 +82,12 @@ type App struct {
 	portOwners map[int]int
 
 	lastMemoryReport time.Time
+	initialSyncDone  bool
+
+	dbSlowThreshold  time.Duration
+	dbBackoffBase    time.Duration
+	dbBackoffMax     time.Duration
+	multiNodeStagger time.Duration
 }
 
 type nodeRuntime struct {
@@ -113,6 +127,8 @@ type nodeRuntime struct {
 	inboundUsersAdded   int64
 	inboundUsersRemoved int64
 	inboundUsersChanged int64
+	dbFailureCount      int
+	nextDBRetry         time.Time
 }
 
 type panelNode struct {
@@ -203,13 +219,20 @@ func New(ctx context.Context, config *Config) (*App, error) {
 		return nil, err
 	}
 	app := &App{
-		ctx:        ctx,
-		config:     config,
-		done:       make(chan struct{}),
-		nodes:      make(map[int]*nodeRuntime, len(nodeIDs)),
-		nodeOrder:  make([]int, 0, len(nodeIDs)),
-		multiNode:  len(nodeIDs) > 1,
-		portOwners: make(map[int]int),
+		ctx:              ctx,
+		config:           config,
+		done:             make(chan struct{}),
+		nodes:            make(map[int]*nodeRuntime, len(nodeIDs)),
+		nodeOrder:        make([]int, 0, len(nodeIDs)),
+		multiNode:        len(nodeIDs) > 1,
+		portOwners:       make(map[int]int),
+		dbSlowThreshold:  durationFromEnvMilliseconds("DB_SLOW_QUERY_MS", 2000, 0, 60000),
+		dbBackoffBase:    durationFromEnvSeconds("DB_BACKOFF_BASE_SEC", 30, 1, 3600),
+		dbBackoffMax:     durationFromEnvSeconds("DB_BACKOFF_MAX_SEC", 300, 1, 86400),
+		multiNodeStagger: durationFromEnvMilliseconds("MULTI_NODE_STAGGER_MS", 2000, 0, 30000),
+	}
+	if app.dbBackoffMax < app.dbBackoffBase {
+		app.dbBackoffMax = app.dbBackoffBase
 	}
 	for _, nodeID := range nodeIDs {
 		rt := newNodeRuntime(app, int(nodeID), len(nodeIDs) > 1)
@@ -273,6 +296,15 @@ func (*App) Type() interface{} {
 
 func (a *App) Start() error {
 	logInfo("SSPanel INFO: new config")
+	logInfo("SSPanel INFO: backend build",
+		" backend_version=", backendVersion,
+		" source_commit=", backendCommit,
+		" v2ray_version=", core.Version(),
+		" go_version=", runtime.Version(),
+		" db_slow_query_ms=", a.dbSlowThreshold.Milliseconds(),
+		" db_backoff_base_sec=", int64(a.dbBackoffBase/time.Second),
+		" db_backoff_max_sec=", int64(a.dbBackoffMax/time.Second),
+		" multi_node_stagger_ms=", a.multiNodeStagger.Milliseconds())
 	logInfo("SSPanel INFO: using SSpanel direct MySQL mode")
 	logInfo("SSPanel INFO: configured nodes=", a.nodeOrder)
 	if a.config.GetUseMySQL() == 0 {
@@ -549,22 +581,42 @@ func (a *App) syncOnce() error {
 
 	var firstErr error
 	successCount := 0
+	eligibleIndex := 0
 	for _, nodeID := range a.nodeOrder {
 		rt := a.nodes[nodeID]
 		if rt == nil {
 			continue
 		}
+		now := time.Now()
+		if !rt.nextDBRetry.IsZero() && now.Before(rt.nextDBRetry) {
+			if rt.inboundSignature != "" {
+				successCount++
+			}
+			continue
+		}
+		if a.initialSyncDone && a.multiNode && eligibleIndex > 0 && a.multiNodeStagger > 0 {
+			if !a.waitForSyncStagger(a.multiNodeStagger) {
+				return nil
+			}
+		}
+		eligibleIndex++
 		if err := rt.syncOnce(); err != nil {
 			logWarning("SSPanel WARNING: sync failed, node_id="+strconv.Itoa(nodeID), err)
+			if isDatabaseFailure(err) {
+				delay := rt.markDatabaseFailure(time.Now(), a.dbBackoffBase, a.dbBackoffMax)
+				logWarning("SSPanel WARNING: database backoff active, node_id="+strconv.Itoa(nodeID)+" failures="+strconv.Itoa(rt.dbFailureCount)+" retry_in="+delay.String(), err)
+			}
 			if firstErr == nil {
 				firstErr = err
 			}
 			continue
 		}
+		rt.clearDatabaseFailure()
 		if rt.inboundSignature != "" {
 			successCount++
 		}
 	}
+	a.initialSyncDone = true
 	if a.multiNode && successCount > 0 {
 		return nil
 	}
@@ -575,6 +627,39 @@ func (a *App) syncOnce() error {
 		return newError("SSPanel ERROR: no active inbound after sync").AtError()
 	}
 	return firstErr
+}
+
+func (a *App) waitForSyncStagger(delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-a.done:
+		return false
+	}
+}
+
+func (rt *nodeRuntime) markDatabaseFailure(now time.Time, base time.Duration, maximum time.Duration) time.Duration {
+	rt.dbFailureCount++
+	delay := base
+	for attempt := 1; attempt < rt.dbFailureCount && delay < maximum; attempt++ {
+		if delay > maximum/2 {
+			delay = maximum
+			break
+		}
+		delay *= 2
+	}
+	if delay > maximum {
+		delay = maximum
+	}
+	rt.nextDBRetry = now.Add(delay)
+	return delay
+}
+
+func (rt *nodeRuntime) clearDatabaseFailure() {
+	rt.dbFailureCount = 0
+	rt.nextDBRetry = time.Time{}
 }
 
 func (rt *nodeRuntime) syncOnce() error {
@@ -694,6 +779,7 @@ func (rt *nodeRuntime) syncOnce() error {
 }
 
 func (a *App) loadNode(nodeID int) (panelNode, error) {
+	defer a.observeDBOperation("load_node", nodeID, time.Now())
 	var node panelNode
 	var nodeSpeedLimit sql.NullString
 	ctx, cancel := context.WithTimeout(a.ctx, dbOperationTimeout)
@@ -720,6 +806,7 @@ WHERE id = ?`, nodeID)
 }
 
 func (a *App) loadUsers(node panelNode) ([]panelUser, error) {
+	defer a.observeDBOperation("load_users", node.ID, time.Now())
 	query := "SELECT id, passwd, COALESCE(disconnect_ip, ''), COALESCE(forbidden_ip, ''), COALESCE(forbidden_port, '')\n" +
 		"FROM `user`\n" +
 		"WHERE ((class >= ? AND node_group = ?) OR is_admin = 1)\n" +
@@ -779,6 +866,7 @@ func (rt *nodeRuntime) loadUsersCached(node panelNode) ([]panelUser, bool, error
 }
 
 func (a *App) loadUserListSignature(node panelNode) (string, error) {
+	defer a.observeDBOperation("load_user_signature", node.ID, time.Now())
 	query := "SELECT CAST(COUNT(*) AS CHAR), CAST(COALESCE(SUM(id), 0) AS CHAR), CAST(COALESCE(SUM(CRC32(CONCAT_WS('#', id, passwd, COALESCE(disconnect_ip, ''), COALESCE(forbidden_ip, ''), COALESCE(forbidden_port, '')))), 0) AS CHAR)\n" +
 		"FROM `user`\n" +
 		"WHERE ((class >= ? AND node_group = ?) OR is_admin = 1)\n" +
@@ -1051,6 +1139,7 @@ func (rt *nodeRuntime) disableInbound(reason string) error {
 }
 
 func (rt *nodeRuntime) collectTraffic(node panelNode, users []panelUser) (map[int]struct{}, trafficReportStats, error) {
+	defer rt.app.observeDBOperation("report_traffic", rt.nodeID, time.Now())
 	a := rt.app
 	if a.statsManager == nil {
 		return nil, trafficReportStats{}, nil
@@ -1219,6 +1308,7 @@ func (rt *nodeRuntime) runtimeMapCounts() (int, int, int, int, int, int) {
 }
 
 func (rt *nodeRuntime) uploadAliveIP(alive map[int]map[string]struct{}) (int, error) {
+	defer rt.app.observeDBOperation("report_alive_ip", rt.nodeID, time.Now())
 	a := rt.app
 	if len(alive) == 0 {
 		return 0, nil
@@ -1257,6 +1347,7 @@ func (rt *nodeRuntime) uploadAliveIP(alive map[int]map[string]struct{}) (int, er
 }
 
 func (rt *nodeRuntime) syncBlockIPs(now time.Time) error {
+	defer rt.app.observeDBOperation("sync_block_ip", rt.nodeID, time.Now())
 	a := rt.app
 	since := rt.lastBlockIPSync
 	nowUnix := now.Unix()
@@ -1391,8 +1482,9 @@ func (rt *nodeRuntime) pruneBlockedIPsLocked(now int64) (int, int) {
 }
 
 func (rt *nodeRuntime) syncDetectRules() error {
+	defer rt.app.observeDBOperation("sync_detect_rules", rt.nodeID, time.Now())
 	a := rt.app
-	signature, err := a.loadDetectRuleSignature()
+	signature, err := a.loadDetectRuleSignature(rt.nodeID)
 	if err != nil {
 		return err
 	}
@@ -1450,7 +1542,8 @@ func (rt *nodeRuntime) syncDetectRules() error {
 	return nil
 }
 
-func (a *App) loadDetectRuleSignature() (string, error) {
+func (a *App) loadDetectRuleSignature(nodeID int) (string, error) {
+	defer a.observeDBOperation("load_detect_signature", nodeID, time.Now())
 	var count, idSum, crcSum string
 	ctx, cancel := context.WithTimeout(a.ctx, dbOperationTimeout)
 	defer cancel()
@@ -1462,6 +1555,7 @@ func (a *App) loadDetectRuleSignature() (string, error) {
 }
 
 func (rt *nodeRuntime) uploadDetectLogs() error {
+	defer rt.app.observeDBOperation("report_detect_logs", rt.nodeID, time.Now())
 	rt.access.Lock()
 	if len(rt.detectLogs) == 0 {
 		rt.access.Unlock()
@@ -1520,6 +1614,7 @@ func (rt *nodeRuntime) restoreDetectLogs(logs []detectLogKey) {
 }
 
 func (a *App) uploadOnlineLog(nodeID int, onlineUsers int) error {
+	defer a.observeDBOperation("report_online", nodeID, time.Now())
 	now := time.Now().Unix()
 	ctx, cancel := context.WithTimeout(a.ctx, dbOperationTimeout)
 	defer cancel()
@@ -1528,6 +1623,7 @@ func (a *App) uploadOnlineLog(nodeID int, onlineUsers int) error {
 }
 
 func (a *App) uploadNodeInfo(nodeID int, onlineUsers int) error {
+	defer a.observeDBOperation("report_node_info", nodeID, time.Now())
 	load := readLoadAverage()
 	uptime := readUptime()
 	now := time.Now().Unix()
@@ -1541,6 +1637,7 @@ func (a *App) uploadNodeInfo(nodeID int, onlineUsers int) error {
 }
 
 func (a *App) uploadNodeHeartbeat(nodeID int, now time.Time) error {
+	defer a.observeDBOperation("update_heartbeat", nodeID, time.Now())
 	ctx, cancel := context.WithTimeout(a.ctx, dbOperationTimeout)
 	defer cancel()
 	_, err := a.db.ExecContext(ctx, "UPDATE ss_node SET node_heartbeat = ? WHERE id = ?", now.Unix(), nodeID)
@@ -2137,6 +2234,62 @@ func markReportFailure(last *time.Time, intervalSeconds uint32, now time.Time) {
 		retry = interval
 	}
 	*last = now.Add(-interval + retry)
+}
+
+func (a *App) observeDBOperation(operation string, nodeID int, started time.Time) {
+	if a.dbSlowThreshold <= 0 {
+		return
+	}
+	elapsed := time.Since(started)
+	if elapsed < a.dbSlowThreshold {
+		return
+	}
+	logWarning("SSPanel WARNING: slow database operation, operation="+operation+" node_id="+strconv.Itoa(nodeID)+" elapsed_ms="+strconv.FormatInt(elapsed.Milliseconds(), 10)+" threshold_ms="+strconv.FormatInt(a.dbSlowThreshold.Milliseconds(), 10), nil)
+}
+
+func isDatabaseFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, sql.ErrConnDone) || errors.Is(err, driver.ErrBadConn) {
+		return true
+	}
+	var mysqlErr *mysql.MySQLError
+	if errors.As(err, &mysqlErr) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	message := strings.ToLower(err.Error())
+	for _, marker := range []string{"connection reset", "broken pipe", "bad connection", "connection refused", "i/o timeout", "server has gone away", "lost connection"} {
+		if strings.Contains(message, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func durationFromEnvMilliseconds(name string, fallback int64, minimum int64, maximum int64) time.Duration {
+	return durationFromEnv(name, fallback, minimum, maximum, time.Millisecond)
+}
+
+func durationFromEnvSeconds(name string, fallback int64, minimum int64, maximum int64) time.Duration {
+	return durationFromEnv(name, fallback, minimum, maximum, time.Second)
+}
+
+func durationFromEnv(name string, fallback int64, minimum int64, maximum int64, unit time.Duration) time.Duration {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return time.Duration(fallback) * unit
+	}
+	value, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || value < minimum || value > maximum {
+		logWarning("SSPanel WARNING: invalid environment setting name="+name+" value="+raw+" fallback="+strconv.FormatInt(fallback, 10), err)
+		return time.Duration(fallback) * unit
+	}
+	return time.Duration(value) * unit
 }
 
 func formatTraffic(bytes float64) string {

@@ -1,12 +1,17 @@
 FROM golang:1.15.15-buster AS builder
 
+ARG V2HAPPY_VERSION=7.0
+ARG V2HAPPY_COMMIT=unknown
+
 WORKDIR /src
 COPY . .
 
 RUN find . -name '._*' -delete
-RUN go test ./main/jsonlite ./main/distro/all ./app/sspanel ./common/sspanelruntime ./proxy/vmess/inbound ./app/stats
-RUN go list -deps ./main | grep -E 'infra/conf|proxy/(http|socks|trojan|vless|shadowsocks)|transport/internet/(kcp|quic|websocket)' && exit 1 || true
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o /out/v2happy ./main
+RUN go test ./main/jsonlite ./main/distro/all ./app/sspanel ./common/sspanelruntime ./proxy/vmess/inbound ./app/stats \
+    && if go list -deps ./main | grep -Eq 'infra/conf|proxy/(http|socks|trojan|vless|shadowsocks)|transport/internet/(kcp|quic|websocket)'; then exit 1; fi \
+    && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
+        -ldflags="-s -w -X v2ray.com/core/app/sspanel.backendVersion=${V2HAPPY_VERSION} -X v2ray.com/core/app/sspanel.backendCommit=${V2HAPPY_COMMIT}" \
+        -o /out/v2happy ./main
 
 FROM debian:11-slim
 
