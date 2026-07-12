@@ -7,6 +7,8 @@ import (
 	"database/sql/driver"
 	"errors"
 	"os"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -61,5 +63,50 @@ func TestDurationFromEnv(t *testing.T) {
 	os.Setenv(name, "invalid")
 	if got := durationFromEnvMilliseconds(name, 2000, 0, 5000); got != 2*time.Second {
 		t.Fatalf("fallback duration=%s, want 2s", got)
+	}
+}
+
+func TestUserConnectionLimitIsAtomic(t *testing.T) {
+	const limit = 800
+	const attempts = 1000
+	rt := &nodeRuntime{activeConns: make(map[int]int)}
+	var accepted int64
+	var wg sync.WaitGroup
+	for i := 0; i < attempts; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if rt.tryAddActiveConnection(42, limit) {
+				atomic.AddInt64(&accepted, 1)
+			}
+		}()
+	}
+	wg.Wait()
+	if accepted != limit {
+		t.Fatalf("accepted=%d, want %d", accepted, limit)
+	}
+	if got := rt.activeConnectionCount(42); got != limit {
+		t.Fatalf("active connections=%d, want %d", got, limit)
+	}
+	if rt.connectionRejected != attempts-limit {
+		t.Fatalf("rejected=%d, want %d", rt.connectionRejected, attempts-limit)
+	}
+
+	rt.removeActiveConnection(42)
+	if !rt.tryAddActiveConnection(42, limit) {
+		t.Fatal("released connection slot was not reusable")
+	}
+}
+
+func TestIntegerFromEnv(t *testing.T) {
+	const name = "SSPANEL_TEST_INTEGER"
+	defer os.Unsetenv(name)
+	os.Setenv(name, "800")
+	if got := integerFromEnv(name, 100, 0, 1000); got != 800 {
+		t.Fatalf("integer=%d, want 800", got)
+	}
+	os.Setenv(name, "1001")
+	if got := integerFromEnv(name, 100, 0, 1000); got != 100 {
+		t.Fatalf("fallback integer=%d, want 100", got)
 	}
 }

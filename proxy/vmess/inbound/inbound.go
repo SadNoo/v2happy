@@ -273,7 +273,16 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection i
 		return newError("destination rejected by SSPanel ", rejectReason, ": ", request.User.Email, " -> ", request.Destination()).AtInfo()
 	}
 
-	sspanelruntime.RecordConnectionOpen(request.User.Email)
+	if rejectReason := sspanelruntime.TryRecordConnectionOpen(request.User.Email); rejectReason != "" {
+		log.Record(&log.AccessMessage{
+			From:   connection.RemoteAddr(),
+			To:     request.Destination(),
+			Status: log.AccessRejected,
+			Reason: "Rejected by SSPanel " + rejectReason,
+			Email:  request.User.Email,
+		})
+		return newError("client rejected by SSPanel ", rejectReason, ": ", request.User.Email).AtInfo()
+	}
 	defer sspanelruntime.RecordConnectionClose(request.User.Email)
 
 	if request.Command != protocol.RequestCommandMux {

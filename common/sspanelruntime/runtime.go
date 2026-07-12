@@ -24,6 +24,11 @@ type connectionHook interface {
 	RecordConnectionClose(email string)
 }
 
+type connectionLimitHook interface {
+	TryRecordConnectionOpen(email string) string
+	RecordConnectionClose(email string)
+}
+
 var (
 	access     sync.RWMutex
 	activeHook Hook
@@ -67,6 +72,22 @@ func RecordConnectionOpen(email string) {
 	if connHook, ok := hook.(connectionHook); ok {
 		connHook.RecordConnectionOpen(email)
 	}
+}
+
+func TryRecordConnectionOpen(email string) string {
+	access.RLock()
+	hook := activeHook
+	access.RUnlock()
+	if hook == nil {
+		return ""
+	}
+	if limitHook, ok := hook.(connectionLimitHook); ok {
+		return limitHook.TryRecordConnectionOpen(email)
+	}
+	if connHook, ok := hook.(connectionHook); ok {
+		connHook.RecordConnectionOpen(email)
+	}
+	return ""
 }
 
 func RecordConnectionClose(email string) {

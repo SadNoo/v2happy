@@ -88,6 +88,7 @@ type App struct {
 	dbBackoffBase    time.Duration
 	dbBackoffMax     time.Duration
 	multiNodeStagger time.Duration
+	maxUserConns     int
 }
 
 type nodeRuntime struct {
@@ -129,6 +130,7 @@ type nodeRuntime struct {
 	inboundUsersChanged int64
 	dbFailureCount      int
 	nextDBRetry         time.Time
+	connectionRejected  uint64
 }
 
 type panelNode struct {
@@ -230,6 +232,7 @@ func New(ctx context.Context, config *Config) (*App, error) {
 		dbBackoffBase:    durationFromEnvSeconds("DB_BACKOFF_BASE_SEC", 30, 1, 3600),
 		dbBackoffMax:     durationFromEnvSeconds("DB_BACKOFF_MAX_SEC", 300, 1, 86400),
 		multiNodeStagger: durationFromEnvMilliseconds("MULTI_NODE_STAGGER_MS", 2000, 0, 30000),
+		maxUserConns:     integerFromEnv("MAX_CONNECTIONS_PER_USER", 800, 0, 1000000),
 	}
 	if app.dbBackoffMax < app.dbBackoffBase {
 		app.dbBackoffMax = app.dbBackoffBase
@@ -304,7 +307,8 @@ func (a *App) Start() error {
 		" db_slow_query_ms=", a.dbSlowThreshold.Milliseconds(),
 		" db_backoff_base_sec=", int64(a.dbBackoffBase/time.Second),
 		" db_backoff_max_sec=", int64(a.dbBackoffMax/time.Second),
-		" multi_node_stagger_ms=", a.multiNodeStagger.Milliseconds())
+		" multi_node_stagger_ms=", a.multiNodeStagger.Milliseconds(),
+		" max_connections_per_user=", a.maxUserConns)
 	logInfo("SSPanel INFO: using SSpanel direct MySQL mode")
 	logInfo("SSPanel INFO: configured nodes=", a.nodeOrder)
 	if a.config.GetUseMySQL() == 0 {
@@ -368,6 +372,17 @@ func (a *App) RecordConnectionOpen(email string) {
 	rt.addActiveConnection(userID)
 }
 
+func (a *App) TryRecordConnectionOpen(email string) string {
+	rt, userID, ok := a.nodeByUserEmail(email)
+	if !ok {
+		return ""
+	}
+	if rt.tryAddActiveConnection(userID, a.maxUserConns) {
+		return ""
+	}
+	return "connection_limit"
+}
+
 func (a *App) RecordConnectionClose(email string) {
 	rt, userID, ok := a.nodeByUserEmail(email)
 	if !ok {
@@ -377,12 +392,21 @@ func (a *App) RecordConnectionClose(email string) {
 }
 
 func (rt *nodeRuntime) addActiveConnection(userID int) {
+	rt.tryAddActiveConnection(userID, 0)
+}
+
+func (rt *nodeRuntime) tryAddActiveConnection(userID int, limit int) bool {
 	rt.access.Lock()
+	defer rt.access.Unlock()
+	if limit > 0 && rt.activeConns[userID] >= limit {
+		rt.connectionRejected++
+		return false
+	}
 	if rt.activeConns == nil {
 		rt.activeConns = make(map[int]int)
 	}
 	rt.activeConns[userID]++
-	rt.access.Unlock()
+	return true
 }
 
 func (rt *nodeRuntime) removeActiveConnection(userID int) {
@@ -1293,7 +1317,7 @@ func (rt *nodeRuntime) aliveIPRecordCountLocked() int {
 	return records
 }
 
-func (rt *nodeRuntime) runtimeMapCounts() (int, int, int, int, int, int) {
+func (rt *nodeRuntime) runtimeMapCounts() (int, int, int, int, int, int, uint64) {
 	rt.access.RLock()
 	defer rt.access.RUnlock()
 	activeUsers := 0
@@ -1304,7 +1328,7 @@ func (rt *nodeRuntime) runtimeMapCounts() (int, int, int, int, int, int) {
 			activeConnections += count
 		}
 	}
-	return len(rt.retiringUsers), len(rt.lastTraffic), len(rt.disconnected), len(rt.blockedIPs), activeUsers, activeConnections
+	return len(rt.retiringUsers), len(rt.lastTraffic), len(rt.disconnected), len(rt.blockedIPs), activeUsers, activeConnections, rt.connectionRejected
 }
 
 func (rt *nodeRuntime) uploadAliveIP(alive map[int]map[string]struct{}) (int, error) {
@@ -1990,6 +2014,7 @@ func (a *App) logMemoryDiagnostics(now time.Time) {
 	totalBlockedIPs := 0
 	totalActiveUsers := 0
 	totalActiveConnections := 0
+	totalConnectionRejected := uint64(0)
 	totalCachedUsers := 0
 	totalInboundUsers := 0
 	totalInboundRebuilds := int64(0)
@@ -2004,7 +2029,7 @@ func (a *App) logMemoryDiagnostics(now time.Time) {
 			continue
 		}
 		aliveUsers, aliveRecords := rt.aliveIPPendingCounts()
-		retiringUsers, trafficCursors, disconnectedUsers, blockedIPs, activeUsers, activeConnections := rt.runtimeMapCounts()
+		retiringUsers, trafficCursors, disconnectedUsers, blockedIPs, activeUsers, activeConnections, connectionRejected := rt.runtimeMapCounts()
 		totalAliveUsers += aliveUsers
 		totalAliveRecords += aliveRecords
 		totalRetiringUsers += retiringUsers
@@ -2013,6 +2038,7 @@ func (a *App) logMemoryDiagnostics(now time.Time) {
 		totalBlockedIPs += blockedIPs
 		totalActiveUsers += activeUsers
 		totalActiveConnections += activeConnections
+		totalConnectionRejected += connectionRejected
 		totalCachedUsers += len(rt.cachedUsers)
 		totalInboundUsers += len(rt.inboundUsers)
 		totalInboundRebuilds += rt.inboundRebuilds
@@ -2048,6 +2074,7 @@ func (a *App) logMemoryDiagnostics(now time.Time) {
 		" blocked_ips=", totalBlockedIPs,
 		" active_users=", totalActiveUsers,
 		" active_connections=", totalActiveConnections,
+		" connection_limit_rejected=", totalConnectionRejected,
 		" cached_users=", totalCachedUsers,
 		" inbound_users=", totalInboundUsers,
 		" inbound_rebuilds=", totalInboundRebuilds,
@@ -2290,6 +2317,19 @@ func durationFromEnv(name string, fallback int64, minimum int64, maximum int64, 
 		return time.Duration(fallback) * unit
 	}
 	return time.Duration(value) * unit
+}
+
+func integerFromEnv(name string, fallback int, minimum int, maximum int) int {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return fallback
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil || value < minimum || value > maximum {
+		logWarning("SSPanel WARNING: invalid environment setting name="+name+" value="+raw+" fallback="+strconv.Itoa(fallback), err)
+		return fallback
+	}
+	return value
 }
 
 func formatTraffic(bytes float64) string {
