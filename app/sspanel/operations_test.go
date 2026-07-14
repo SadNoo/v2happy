@@ -7,6 +7,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"os"
+	"regexp"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -122,6 +123,72 @@ func TestApplyBlockIPEventsUsesNewestEvent(t *testing.T) {
 				t.Fatalf("blocked=%v, want %v", found, test.wantBlocked)
 			}
 		})
+	}
+}
+
+func TestApplyBlockIPEventsPreservesNewerExistingBlock(t *testing.T) {
+	blocked := map[string]int64{"203.0.113.10": 105}
+	added, removed := applyBlockIPEvents(
+		blocked,
+		map[string]int64{"203.0.113.10": 100},
+		map[string]int64{"203.0.113.10": 101},
+	)
+	if added != 0 || removed != 0 {
+		t.Fatalf("added=%d removed=%d, want 0/0", added, removed)
+	}
+	if got := blocked["203.0.113.10"]; got != 105 {
+		t.Fatalf("block timestamp=%d, want 105", got)
+	}
+}
+
+func TestAliveIPRecordCountStaysExactAcrossDrainRestore(t *testing.T) {
+	rt := newNodeRuntime(&App{}, 1, false)
+	rt.recordAliveIP(10, "203.0.113.1")
+	rt.recordAliveIP(10, "203.0.113.1")
+	rt.recordAliveIP(10, "203.0.113.2")
+	if users, records := rt.aliveIPPendingCounts(); users != 1 || records != 2 {
+		t.Fatalf("before drain users=%d records=%d, want 1/2", users, records)
+	}
+	drained := rt.drainAliveIP()
+	if users, records := rt.aliveIPPendingCounts(); users != 0 || records != 0 {
+		t.Fatalf("after drain users=%d records=%d, want 0/0", users, records)
+	}
+	rt.recordAliveIP(10, "203.0.113.2")
+	rt.restoreAliveIP(drained)
+	if users, records := rt.aliveIPPendingCounts(); users != 1 || records != 2 {
+		t.Fatalf("after restore users=%d records=%d, want 1/2", users, records)
+	}
+}
+
+func TestCloneInboundUsersDropsDatabaseOnlyFields(t *testing.T) {
+	users := []panelUser{{
+		ID:            42,
+		Passwd:        "secret",
+		DisconnectIP:  "203.0.113.1",
+		ForbiddenIP:   "198.51.100.1",
+		ForbiddenPort: "25",
+		VmessEmail:    "sspanel-user-42",
+		VmessUUID:     "11111111-1111-1111-1111-111111111111",
+	}}
+	cloned := cloneInboundUsers(users)
+	if len(cloned) != 1 {
+		t.Fatalf("cloned users=%d, want 1", len(cloned))
+	}
+	if cloned[0].VmessEmail != users[0].VmessEmail || cloned[0].VmessUUID != users[0].VmessUUID {
+		t.Fatal("VMess identity was not preserved")
+	}
+	if cloned[0].ID != 0 || cloned[0].Passwd != "" || cloned[0].DisconnectIP != "" || cloned[0].ForbiddenIP != "" || cloned[0].ForbiddenPort != "" {
+		t.Fatal("database-only fields were retained in inbound snapshot")
+	}
+}
+
+func TestSharedDetectRuleMatch(t *testing.T) {
+	app := &App{detectRules: []detectRule{{ID: 7, Pattern: regexp.MustCompile(`(^|\.)example\.com$`)}}}
+	if got := app.matchDetectRule("www.example.com", "www.example.com:443"); got != 7 {
+		t.Fatalf("matched rule=%d, want 7", got)
+	}
+	if got := app.matchDetectRule("example.net", "example.net:443"); got != 0 {
+		t.Fatalf("matched unrelated rule=%d, want 0", got)
 	}
 }
 

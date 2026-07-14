@@ -81,6 +81,12 @@ type App struct {
 	portAccess sync.Mutex
 	portOwners map[int]int
 
+	policyAccess      sync.RWMutex
+	detectRules       []detectRule
+	detectSignature   string
+	unblockedIPs      map[string]int64
+	lastUnblockIPSync int64
+
 	lastMemoryReport time.Time
 	initialSyncDone  bool
 
@@ -97,19 +103,19 @@ type nodeRuntime struct {
 	inboundTag string
 	multiNode  bool
 
-	access        sync.RWMutex
-	users         map[int]panelUser
-	retiringUsers map[int]panelUser
-	retiringIdle  map[int]int
-	aliveIPs      map[int]map[string]struct{}
-	disconnected  map[int]map[string]struct{}
-	forbiddenIPs  map[int]map[string]struct{}
-	forbiddenPort map[int][]portRange
-	blockedIPs    map[string]int64
-	detectRules   []detectRule
-	detectLogs    map[detectLogKey]struct{}
-	lastTraffic   map[int]trafficPair
-	activeConns   map[int]int
+	access         sync.RWMutex
+	users          map[int]panelUser
+	retiringUsers  map[int]panelUser
+	retiringIdle   map[int]int
+	aliveIPs       map[int]map[string]struct{}
+	aliveIPRecords int
+	disconnected   map[int]map[string]struct{}
+	forbiddenIPs   map[int]map[string]struct{}
+	forbiddenPort  map[int][]portRange
+	blockedIPs     map[string]int64
+	detectLogs     map[detectLogKey]struct{}
+	lastTraffic    map[int]trafficPair
+	activeConns    map[int]int
 
 	inboundSignature    string
 	inboundSettings     vmessNodeSettings
@@ -122,7 +128,6 @@ type nodeRuntime struct {
 	lastNodeReport      time.Time
 	lastOnlineReport    time.Time
 	lastBlockIPSync     int64
-	detectSignature     string
 	inboundRebuilds     int64
 	inboundUserUpdates  int64
 	inboundUsersAdded   int64
@@ -228,6 +233,7 @@ func New(ctx context.Context, config *Config) (*App, error) {
 		nodeOrder:        make([]int, 0, len(nodeIDs)),
 		multiNode:        len(nodeIDs) > 1,
 		portOwners:       make(map[int]int),
+		unblockedIPs:     make(map[string]int64),
 		dbSlowThreshold:  durationFromEnvMilliseconds("DB_SLOW_QUERY_MS", 2000, 0, 60000),
 		dbBackoffBase:    durationFromEnvSeconds("DB_BACKOFF_BASE_SEC", 30, 1, 3600),
 		dbBackoffMax:     durationFromEnvSeconds("DB_BACKOFF_MAX_SEC", 300, 1, 86400),
@@ -440,10 +446,11 @@ func (rt *nodeRuntime) recordAliveIP(userID int, ip string) {
 	if _, found := rt.aliveIPs[userID][ip]; found {
 		return
 	}
-	if len(rt.aliveIPs[userID]) >= aliveIPPerUserMax || rt.aliveIPRecordCountLocked() >= aliveIPNodeMax {
+	if len(rt.aliveIPs[userID]) >= aliveIPPerUserMax || rt.aliveIPRecords >= aliveIPNodeMax {
 		return
 	}
 	rt.aliveIPs[userID][ip] = struct{}{}
+	rt.aliveIPRecords++
 }
 
 func (a *App) ShouldReject(email string, ip string) bool {
@@ -497,18 +504,9 @@ func (rt *nodeRuntime) rejectDestination(userID int, address string, port uint16
 			return "forbidden_port"
 		}
 	}
-	target := normalizedAddress + ":" + strconv.Itoa(int(port))
-	matchedRuleID := 0
-	for _, rule := range rt.detectRules {
-		if rule.Pattern == nil {
-			continue
-		}
-		if rule.Pattern.MatchString(normalizedAddress) || rule.Pattern.MatchString(target) {
-			matchedRuleID = rule.ID
-			break
-		}
-	}
 	rt.access.RUnlock()
+	target := normalizedAddress + ":" + strconv.Itoa(int(port))
+	matchedRuleID := rt.app.matchDetectRule(normalizedAddress, target)
 	if matchedRuleID != 0 {
 		rt.access.Lock()
 		rt.queueDetectLogLocked(userID, matchedRuleID)
@@ -516,6 +514,20 @@ func (rt *nodeRuntime) rejectDestination(userID int, address string, port uint16
 		return "blockedrule"
 	}
 	return ""
+}
+
+func (a *App) matchDetectRule(address string, target string) int {
+	a.policyAccess.RLock()
+	defer a.policyAccess.RUnlock()
+	for _, rule := range a.detectRules {
+		if rule.Pattern == nil {
+			continue
+		}
+		if rule.Pattern.MatchString(address) || rule.Pattern.MatchString(target) {
+			return rule.ID
+		}
+	}
+	return 0
 }
 
 func (rt *nodeRuntime) queueDetectLogLocked(userID int, listID int) {
@@ -603,6 +615,16 @@ func (a *App) loop() {
 func (a *App) syncOnce() error {
 	defer a.logMemoryDiagnostics(time.Now())
 
+	now := time.Now()
+	if a.hasEligibleNode(now) {
+		if err := a.syncUnblockIPs(now); err != nil {
+			logWarning("SSPanel WARNING: failed to sync unblock ips", err)
+		}
+		if err := a.syncDetectRules(); err != nil {
+			logWarning("SSPanel WARNING: failed to sync detect rules", err)
+		}
+	}
+
 	var firstErr error
 	successCount := 0
 	eligibleIndex := 0
@@ -651,6 +673,16 @@ func (a *App) syncOnce() error {
 		return newError("SSPanel ERROR: no active inbound after sync").AtError()
 	}
 	return firstErr
+}
+
+func (a *App) hasEligibleNode(now time.Time) bool {
+	for _, nodeID := range a.nodeOrder {
+		rt := a.nodes[nodeID]
+		if rt != nil && (rt.nextDBRetry.IsZero() || !now.Before(rt.nextDBRetry)) {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *App) waitForSyncStagger(delay time.Duration) bool {
@@ -724,9 +756,6 @@ func (rt *nodeRuntime) syncOnce() error {
 	}
 	if err := rt.syncBlockIPs(now); err != nil {
 		logWarning("SSPanel WARNING: failed to sync block ips, node_id="+strconv.Itoa(rt.nodeID), err)
-	}
-	if err := rt.syncDetectRules(); err != nil {
-		logWarning("SSPanel WARNING: failed to sync detect rules, node_id="+strconv.Itoa(rt.nodeID), err)
 	}
 	inboundUpdated, err := rt.ensureInbound(settings, users, usersReloaded)
 	if err != nil {
@@ -925,7 +954,7 @@ func (rt *nodeRuntime) ensureInbound(settings vmessNodeSettings, users []panelUs
 	if rt.inboundSignature != "" && sameInboundSettings(settings, rt.inboundSettings) {
 		added, removed, changed, err := rt.updateInboundUsers(settings, users)
 		if err == nil {
-			rt.inboundUsers = clonePanelUsers(users)
+			rt.inboundUsers = cloneInboundUsers(users)
 			rt.inboundSignature = signature
 			rt.inboundUserUpdates++
 			rt.inboundUsersAdded += int64(added)
@@ -972,7 +1001,7 @@ func (rt *nodeRuntime) replaceInbound(settings vmessNodeSettings, users []panelU
 	}
 	rt.inboundSettings = settings
 	rt.inboundHandler = handler
-	rt.inboundUsers = clonePanelUsers(users)
+	rt.inboundUsers = cloneInboundUsers(users)
 	rt.inboundRebuilds++
 	debug.FreeOSMemory()
 	logInfo("SSPanel INFO: inbound rebuilt, node_id=", rt.nodeID, " reason=", reason, " listen=0.0.0.0:", settings.Port, " users=", len(users), " rebuilds=", rt.inboundRebuilds)
@@ -1115,12 +1144,17 @@ func vmessMemoryUser(settings vmessNodeSettings, user panelUser) (*protocol.Memo
 	}).ToMemoryUser()
 }
 
-func clonePanelUsers(users []panelUser) []panelUser {
+func cloneInboundUsers(users []panelUser) []panelUser {
 	if len(users) == 0 {
 		return nil
 	}
-	cloned := make([]panelUser, len(users))
-	copy(cloned, users)
+	cloned := make([]panelUser, 0, len(users))
+	for _, user := range users {
+		cloned = append(cloned, panelUser{
+			VmessEmail: user.VmessEmail,
+			VmessUUID:  user.VmessUUID,
+		})
+	}
 	return cloned
 }
 
@@ -1134,7 +1168,7 @@ func (rt *nodeRuntime) restoreInbound(settings vmessNodeSettings, users []panelU
 	}
 	rt.inboundSettings = settings
 	rt.inboundHandler = handler
-	rt.inboundUsers = clonePanelUsers(users)
+	rt.inboundUsers = cloneInboundUsers(users)
 	logInfo("SSPanel INFO: previous inbound restored, node_id=", rt.nodeID, " listen=0.0.0.0:", settings.Port, " users=", len(users))
 	return nil
 }
@@ -1269,6 +1303,7 @@ func (rt *nodeRuntime) drainAliveIP() map[int]map[string]struct{} {
 	}
 	alive := rt.aliveIPs
 	rt.aliveIPs = make(map[int]map[string]struct{}, len(alive))
+	rt.aliveIPRecords = 0
 	rt.access.Unlock()
 	return alive
 }
@@ -1286,7 +1321,11 @@ func (rt *nodeRuntime) restoreAliveIP(alive map[int]map[string]struct{}) {
 			rt.aliveIPs[userID] = make(map[string]struct{}, len(ips))
 		}
 		for ip := range ips {
+			if _, found := rt.aliveIPs[userID][ip]; found {
+				continue
+			}
 			rt.aliveIPs[userID][ip] = struct{}{}
+			rt.aliveIPRecords++
 		}
 	}
 	rt.access.Unlock()
@@ -1302,19 +1341,7 @@ func (rt *nodeRuntime) aliveUserCount() int {
 func (rt *nodeRuntime) aliveIPPendingCounts() (int, int) {
 	rt.access.RLock()
 	defer rt.access.RUnlock()
-	records := 0
-	for _, ips := range rt.aliveIPs {
-		records += len(ips)
-	}
-	return len(rt.aliveIPs), records
-}
-
-func (rt *nodeRuntime) aliveIPRecordCountLocked() int {
-	records := 0
-	for _, ips := range rt.aliveIPs {
-		records += len(ips)
-	}
-	return records
+	return len(rt.aliveIPs), rt.aliveIPRecords
 }
 
 func (rt *nodeRuntime) runtimeMapCounts() (int, int, int, int, int, int, uint64) {
@@ -1370,6 +1397,124 @@ func (rt *nodeRuntime) uploadAliveIP(alive map[int]map[string]struct{}) (int, er
 	return totalRecords, nil
 }
 
+func (a *App) syncUnblockIPs(now time.Time) error {
+	defer a.observeDBOperation("sync_unblock_ip", 0, time.Now())
+	nowUnix := now.Unix()
+	a.policyAccess.RLock()
+	since := a.lastUnblockIPSync
+	a.policyAccess.RUnlock()
+	if since == 0 {
+		since = nowUnix - blockIPRetentionSeconds
+		if since < 0 {
+			since = 0
+		}
+	}
+	querySince := since
+	if querySince > blockIPSyncOverlapSeconds {
+		querySince -= blockIPSyncOverlapSeconds
+	} else {
+		querySince = 0
+	}
+
+	ctx, cancel := context.WithTimeout(a.ctx, dbOperationTimeout)
+	defer cancel()
+	rows, err := a.db.QueryContext(ctx, "SELECT ip, datetime FROM unblockip WHERE datetime > ? ORDER BY datetime DESC LIMIT ?", querySince, blockIPQueryLimit)
+	if err != nil {
+		return err
+	}
+	events := make(map[string]int64, 16)
+	rowCount := 0
+	maxSeen := nowUnix
+	for rows.Next() {
+		rowCount++
+		var ip string
+		var ts int64
+		if err := rows.Scan(&ip, &ts); err != nil {
+			rows.Close()
+			return err
+		}
+		ip = normalizeRuleToken(ip)
+		if ip != "" {
+			if previous, found := events[ip]; !found || ts > previous {
+				events[ip] = ts
+			}
+		}
+		if ts > maxSeen {
+			maxSeen = ts
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if rowCount >= blockIPQueryLimit {
+		logInfo("SSPanel INFO: shared unblock ip query hit limit, limit=", blockIPQueryLimit)
+	}
+
+	a.policyAccess.Lock()
+	if a.unblockedIPs == nil {
+		a.unblockedIPs = make(map[string]int64, len(events))
+	}
+	for ip, ts := range events {
+		if previous, found := a.unblockedIPs[ip]; !found || ts > previous {
+			a.unblockedIPs[ip] = ts
+		}
+	}
+	cutoff := nowUnix - blockIPRetentionSeconds
+	for ip, ts := range a.unblockedIPs {
+		if ts > 0 && ts < cutoff {
+			delete(a.unblockedIPs, ip)
+		}
+	}
+	if overflow := len(a.unblockedIPs) - blockIPMaxEntries; overflow > 0 {
+		items := make([]blockIPItem, 0, len(a.unblockedIPs))
+		for ip, ts := range a.unblockedIPs {
+			items = append(items, blockIPItem{IP: ip, Timestamp: ts})
+		}
+		sort.Slice(items, func(i, j int) bool { return items[i].Timestamp < items[j].Timestamp })
+		for index := 0; index < overflow; index++ {
+			delete(a.unblockedIPs, items[index].IP)
+		}
+	}
+	a.lastUnblockIPSync = maxSeen
+	cacheCount := len(a.unblockedIPs)
+	a.policyAccess.Unlock()
+
+	removed := 0
+	if len(events) > 0 {
+		for _, nodeID := range a.nodeOrder {
+			rt := a.nodes[nodeID]
+			if rt == nil {
+				continue
+			}
+			rt.access.Lock()
+			_, nodeRemoved := applyBlockIPEvents(rt.blockedIPs, nil, events)
+			rt.access.Unlock()
+			removed += nodeRemoved
+		}
+	}
+	if len(events) > 0 || removed > 0 {
+		logInfo("SSPanel INFO: shared unblock ip sync completed, events=", len(events), " removed=", removed, " cached_unblock_ips=", cacheCount, " query_since=", querySince)
+	}
+	return nil
+}
+
+func (a *App) unblockEventsFor(blockEvents map[string]int64) map[string]int64 {
+	if len(blockEvents) == 0 {
+		return nil
+	}
+	a.policyAccess.RLock()
+	defer a.policyAccess.RUnlock()
+	result := make(map[string]int64)
+	for ip := range blockEvents {
+		if ts, found := a.unblockedIPs[ip]; found {
+			result[ip] = ts
+		}
+	}
+	return result
+}
+
 func (rt *nodeRuntime) syncBlockIPs(now time.Time) error {
 	defer rt.app.observeDBOperation("sync_block_ip", rt.nodeID, time.Now())
 	a := rt.app
@@ -1396,7 +1541,7 @@ func (rt *nodeRuntime) syncBlockIPs(now time.Time) error {
 	}
 	blockEvents := make(map[string]int64, 16)
 	blockRows := 0
-	maxSeen := since
+	maxSeen := nowUnix
 	for rows.Next() {
 		blockRows++
 		var ip string
@@ -1425,39 +1570,7 @@ func (rt *nodeRuntime) syncBlockIPs(now time.Time) error {
 		logInfo("SSPanel INFO: block ip query hit limit, node_id=", rt.nodeID, " limit=", blockIPQueryLimit)
 	}
 
-	rows, err = a.db.QueryContext(ctx, "SELECT ip, datetime FROM unblockip WHERE datetime > ? ORDER BY datetime DESC LIMIT ?", querySince, blockIPQueryLimit)
-	if err != nil {
-		return err
-	}
-	unblockEvents := make(map[string]int64, 16)
-	unblockRows := 0
-	for rows.Next() {
-		unblockRows++
-		var ip string
-		var ts int64
-		if err := rows.Scan(&ip, &ts); err != nil {
-			rows.Close()
-			return err
-		}
-		ip = normalizeRuleToken(ip)
-		if ip != "" {
-			if previous, found := unblockEvents[ip]; !found || ts > previous {
-				unblockEvents[ip] = ts
-			}
-		}
-		if ts > maxSeen {
-			maxSeen = ts
-		}
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return err
-	}
-	rows.Close()
-
-	if unblockRows >= blockIPQueryLimit {
-		logInfo("SSPanel INFO: unblock ip query hit limit, node_id=", rt.nodeID, " limit=", blockIPQueryLimit)
-	}
+	unblockEvents := a.unblockEventsFor(blockEvents)
 
 	rt.access.Lock()
 	if rt.blockedIPs == nil {
@@ -1479,23 +1592,28 @@ func applyBlockIPEvents(blocked map[string]int64, blockEvents map[string]int64, 
 	added := 0
 	removed := 0
 	for ip, blockTime := range blockEvents {
+		previous, wasBlocked := blocked[ip]
+		effectiveBlockTime := blockTime
+		if previous > effectiveBlockTime {
+			effectiveBlockTime = previous
+		}
 		unblockTime, hasUnblock := unblockEvents[ip]
-		if hasUnblock && unblockTime > blockTime {
-			if _, found := blocked[ip]; found {
+		if hasUnblock && unblockTime > effectiveBlockTime {
+			if wasBlocked {
 				delete(blocked, ip)
 				removed++
 			}
 			delete(unblockEvents, ip)
 			continue
 		}
-		if previous, found := blocked[ip]; !found || previous != blockTime {
+		if !wasBlocked || blockTime > previous {
 			blocked[ip] = blockTime
 			added++
 		}
 		delete(unblockEvents, ip)
 	}
-	for ip := range unblockEvents {
-		if _, found := blocked[ip]; found {
+	for ip, unblockTime := range unblockEvents {
+		if blockTime, found := blocked[ip]; found && unblockTime > blockTime {
 			delete(blocked, ip)
 			removed++
 		}
@@ -1534,14 +1652,16 @@ func (rt *nodeRuntime) pruneBlockedIPsLocked(now int64) (int, int) {
 	return expired, capped
 }
 
-func (rt *nodeRuntime) syncDetectRules() error {
-	defer rt.app.observeDBOperation("sync_detect_rules", rt.nodeID, time.Now())
-	a := rt.app
-	signature, err := a.loadDetectRuleSignature(rt.nodeID)
+func (a *App) syncDetectRules() error {
+	defer a.observeDBOperation("sync_detect_rules", 0, time.Now())
+	signature, err := a.loadDetectRuleSignature(0)
 	if err != nil {
 		return err
 	}
-	if signature == rt.detectSignature {
+	a.policyAccess.RLock()
+	unchanged := signature == a.detectSignature
+	a.policyAccess.RUnlock()
+	if unchanged {
 		return nil
 	}
 
@@ -1577,7 +1697,7 @@ func (rt *nodeRuntime) syncDetectRules() error {
 		}
 		compiled, err := regexp.Compile(pattern)
 		if err != nil {
-			logWarning("SSPanel WARNING: invalid detect rule skipped, node_id="+strconv.Itoa(rt.nodeID)+" rule_id="+strconv.Itoa(rule.ID), err)
+			logWarning("SSPanel WARNING: invalid shared detect rule skipped, rule_id="+strconv.Itoa(rule.ID), err)
 			continue
 		}
 		rule.Pattern = compiled
@@ -1587,11 +1707,11 @@ func (rt *nodeRuntime) syncDetectRules() error {
 		return err
 	}
 
-	rt.access.Lock()
-	rt.detectRules = rules
-	rt.detectSignature = signature
-	rt.access.Unlock()
-	logInfo("SSPanel INFO: detect rules synced, node_id=", rt.nodeID, " rules=", len(rules), " skipped_by_count=", skippedByCount, " skipped_by_length=", skippedByLength)
+	a.policyAccess.Lock()
+	a.detectRules = rules
+	a.detectSignature = signature
+	a.policyAccess.Unlock()
+	logInfo("SSPanel INFO: shared detect rules synced, rules=", len(rules), " skipped_by_count=", skippedByCount, " skipped_by_length=", skippedByLength)
 	return nil
 }
 
@@ -1605,6 +1725,12 @@ func (a *App) loadDetectRuleSignature(nodeID int) (string, error) {
 		return "", err
 	}
 	return count + ":" + idSum + ":" + crcSum, nil
+}
+
+func (a *App) sharedPolicyCounts() (int, int) {
+	a.policyAccess.RLock()
+	defer a.policyAccess.RUnlock()
+	return len(a.detectRules), len(a.unblockedIPs)
 }
 
 func (rt *nodeRuntime) uploadDetectLogs() error {
@@ -2034,6 +2160,7 @@ func (a *App) logMemoryDiagnostics(now time.Time) {
 	runtime.ReadMemStats(&mem)
 	procMem := readProcStatusMemory()
 	statsCounters, statsUserCounters := a.statsCounterCounts()
+	sharedDetectRules, sharedUnblockIPs := a.sharedPolicyCounts()
 
 	totalAliveUsers := 0
 	totalAliveRecords := 0
@@ -2095,6 +2222,8 @@ func (a *App) logMemoryDiagnostics(now time.Time) {
 		" proc_threads=", procMem.Threads,
 		" stats_counters_total=", statsCounters,
 		" stats_user_counters=", statsUserCounters,
+		" shared_detect_rules=", sharedDetectRules,
+		" shared_unblock_ips=", sharedUnblockIPs,
 		" alive_ip_pending_users=", totalAliveUsers,
 		" alive_ip_pending_records=", totalAliveRecords,
 		" retiring_users=", totalRetiringUsers,
