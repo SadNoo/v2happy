@@ -28,7 +28,12 @@ func TestSessionManagerAdd(t *testing.T) {
 	s = &Session{
 		ID: 4,
 	}
-	m.Add(s)
+	if !m.Add(s) {
+		t.Fatal("failed to add session")
+	}
+	if m.Add(&Session{ID: s.ID}) {
+		t.Fatal("duplicate session ID was accepted")
+	}
 	if s.ID != 4 {
 		t.Error("id: ", s.ID)
 	}

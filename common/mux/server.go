@@ -12,6 +12,7 @@ import (
 	"v2ray.com/core/common/net"
 	"v2ray.com/core/common/protocol"
 	"v2ray.com/core/common/session"
+	"v2ray.com/core/common/sspanelruntime"
 	"v2ray.com/core/features/routing"
 	"v2ray.com/core/transport"
 	"v2ray.com/core/transport/pipe"
@@ -82,7 +83,10 @@ func NewServerWorker(ctx context.Context, d routing.Dispatcher, link *transport.
 	return worker, nil
 }
 
-func handle(ctx context.Context, s *Session, output buf.Writer) {
+func handle(ctx context.Context, s *Session, output buf.Writer, onClose func()) {
+	if onClose != nil {
+		defer onClose()
+	}
 	writer := NewResponseWriter(s.ID, output, s.transferType)
 	if err := buf.Copy(s.input, writer); err != nil {
 		newError("session ", s.ID, " ends.").Base(err).WriteToLog(session.ExportIDToError(ctx))
@@ -110,6 +114,42 @@ func (w *ServerWorker) handleStatusKeepAlive(meta *FrameMetadata, reader *buf.Bu
 
 func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata, reader *buf.BufferedReader) error {
 	newError("received request for ", meta.Target).WriteToLog(session.ExportIDToError(ctx))
+	var email string
+	var source net.Destination
+	if inbound := session.InboundFromContext(ctx); inbound != nil {
+		source = inbound.Source
+		if inbound.User != nil {
+			email = inbound.User.Email
+		}
+	}
+	if email != "" {
+		if rejectReason := sspanelruntime.RejectDestinationReason(email, meta.Target.Address.String(), meta.Target.Port.Value()); rejectReason != "" {
+			log.Record(&log.AccessMessage{
+				From:   source,
+				To:     meta.Target,
+				Status: log.AccessRejected,
+				Reason: "Rejected by SSPanel " + rejectReason,
+				Email:  email,
+			})
+			return w.rejectNewSession(meta, reader)
+		}
+		if rejectReason := sspanelruntime.TryRecordConnectionOpen(email); rejectReason != "" {
+			log.Record(&log.AccessMessage{
+				From:   source,
+				To:     meta.Target,
+				Status: log.AccessRejected,
+				Reason: "Rejected by SSPanel " + rejectReason,
+				Email:  email,
+			})
+			return w.rejectNewSession(meta, reader)
+		}
+	}
+	counted := email != ""
+	releaseConnection := func() {
+		if counted {
+			sspanelruntime.RecordConnectionClose(email)
+		}
+	}
 	{
 		msg := &log.AccessMessage{
 			To:     meta.Target,
@@ -124,6 +164,7 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
 	}
 	link, err := w.dispatcher.Dispatch(ctx, meta.Target)
 	if err != nil {
+		releaseConnection()
 		if meta.Option.Has(OptionData) {
 			buf.Copy(NewStreamReader(reader), buf.Discard)
 		}
@@ -139,8 +180,13 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
 	if meta.Target.Network == net.Network_UDP {
 		s.transferType = protocol.TransferTypePacket
 	}
-	w.sessionManager.Add(s)
-	go handle(ctx, s, w.link.Writer)
+	if !w.sessionManager.Add(s) {
+		releaseConnection()
+		common.Close(link.Reader)
+		common.Close(link.Writer)
+		return w.rejectNewSession(meta, reader)
+	}
+	go handle(ctx, s, w.link.Writer, releaseConnection)
 	if !meta.Option.Has(OptionData) {
 		return nil
 	}
@@ -150,6 +196,15 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
 		buf.Copy(rr, buf.Discard)
 		common.Interrupt(s.input)
 		return s.Close()
+	}
+	return nil
+}
+
+func (w *ServerWorker) rejectNewSession(meta *FrameMetadata, reader *buf.BufferedReader) error {
+	closingWriter := NewResponseWriter(meta.SessionID, w.link.Writer, protocol.TransferTypeStream)
+	closingWriter.Close()
+	if meta.Option.Has(OptionData) {
+		return buf.Copy(NewStreamReader(reader), buf.Discard)
 	}
 	return nil
 }

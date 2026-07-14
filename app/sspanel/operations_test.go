@@ -98,6 +98,33 @@ func TestUserConnectionLimitIsAtomic(t *testing.T) {
 	}
 }
 
+func TestApplyBlockIPEventsUsesNewestEvent(t *testing.T) {
+	tests := []struct {
+		name        string
+		blockTime   int64
+		unblockTime int64
+		wantBlocked bool
+	}{
+		{name: "newer block wins", blockTime: 101, unblockTime: 100, wantBlocked: true},
+		{name: "newer unblock wins", blockTime: 100, unblockTime: 101, wantBlocked: false},
+		{name: "equal timestamps fail closed", blockTime: 100, unblockTime: 100, wantBlocked: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			blocked := make(map[string]int64)
+			applyBlockIPEvents(
+				blocked,
+				map[string]int64{"203.0.113.10": test.blockTime},
+				map[string]int64{"203.0.113.10": test.unblockTime},
+			)
+			_, found := blocked["203.0.113.10"]
+			if found != test.wantBlocked {
+				t.Fatalf("blocked=%v, want %v", found, test.wantBlocked)
+			}
+		})
+	}
+}
+
 func TestIntegerFromEnv(t *testing.T) {
 	const name = "SSPANEL_TEST_INTEGER"
 	defer os.Unsetenv(name)

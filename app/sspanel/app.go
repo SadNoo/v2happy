@@ -1394,10 +1394,11 @@ func (rt *nodeRuntime) syncBlockIPs(now time.Time) error {
 	if err != nil {
 		return err
 	}
-	added := make([]string, 0, 16)
-	addedTimes := make(map[string]int64, 16)
+	blockEvents := make(map[string]int64, 16)
+	blockRows := 0
 	maxSeen := since
 	for rows.Next() {
+		blockRows++
 		var ip string
 		var ts int64
 		if err := rows.Scan(&ip, &ts); err != nil {
@@ -1406,8 +1407,9 @@ func (rt *nodeRuntime) syncBlockIPs(now time.Time) error {
 		}
 		ip = normalizeRuleToken(ip)
 		if ip != "" {
-			added = append(added, ip)
-			addedTimes[ip] = ts
+			if previous, found := blockEvents[ip]; !found || ts > previous {
+				blockEvents[ip] = ts
+			}
 		}
 		if ts > maxSeen {
 			maxSeen = ts
@@ -1419,7 +1421,7 @@ func (rt *nodeRuntime) syncBlockIPs(now time.Time) error {
 	}
 	rows.Close()
 
-	if len(added) >= blockIPQueryLimit {
+	if blockRows >= blockIPQueryLimit {
 		logInfo("SSPanel INFO: block ip query hit limit, node_id=", rt.nodeID, " limit=", blockIPQueryLimit)
 	}
 
@@ -1427,8 +1429,10 @@ func (rt *nodeRuntime) syncBlockIPs(now time.Time) error {
 	if err != nil {
 		return err
 	}
-	removed := make([]string, 0, 16)
+	unblockEvents := make(map[string]int64, 16)
+	unblockRows := 0
 	for rows.Next() {
+		unblockRows++
 		var ip string
 		var ts int64
 		if err := rows.Scan(&ip, &ts); err != nil {
@@ -1437,7 +1441,9 @@ func (rt *nodeRuntime) syncBlockIPs(now time.Time) error {
 		}
 		ip = normalizeRuleToken(ip)
 		if ip != "" {
-			removed = append(removed, ip)
+			if previous, found := unblockEvents[ip]; !found || ts > previous {
+				unblockEvents[ip] = ts
+			}
 		}
 		if ts > maxSeen {
 			maxSeen = ts
@@ -1449,29 +1455,52 @@ func (rt *nodeRuntime) syncBlockIPs(now time.Time) error {
 	}
 	rows.Close()
 
-	if len(removed) >= blockIPQueryLimit {
+	if unblockRows >= blockIPQueryLimit {
 		logInfo("SSPanel INFO: unblock ip query hit limit, node_id=", rt.nodeID, " limit=", blockIPQueryLimit)
 	}
 
 	rt.access.Lock()
 	if rt.blockedIPs == nil {
-		rt.blockedIPs = make(map[string]int64, len(added))
+		rt.blockedIPs = make(map[string]int64, len(blockEvents))
 	}
-	for _, ip := range added {
-		rt.blockedIPs[ip] = addedTimes[ip]
-	}
-	for _, ip := range removed {
-		delete(rt.blockedIPs, ip)
-	}
+	added, removed := applyBlockIPEvents(rt.blockedIPs, blockEvents, unblockEvents)
 	expired, capped := rt.pruneBlockedIPsLocked(nowUnix)
 	rt.lastBlockIPSync = maxSeen
 	blockedCount := len(rt.blockedIPs)
 	rt.access.Unlock()
 
-	if len(added) > 0 || len(removed) > 0 || expired > 0 || capped > 0 {
-		logInfo("SSPanel INFO: block ip sync completed, node_id=", rt.nodeID, " added=", len(added), " removed=", len(removed), " expired=", expired, " capped=", capped, " blocked_ips=", blockedCount, " sync_time=", nowUnix, " query_since=", querySince)
+	if added > 0 || removed > 0 || expired > 0 || capped > 0 {
+		logInfo("SSPanel INFO: block ip sync completed, node_id=", rt.nodeID, " added=", added, " removed=", removed, " expired=", expired, " capped=", capped, " blocked_ips=", blockedCount, " sync_time=", nowUnix, " query_since=", querySince)
 	}
 	return nil
+}
+
+func applyBlockIPEvents(blocked map[string]int64, blockEvents map[string]int64, unblockEvents map[string]int64) (int, int) {
+	added := 0
+	removed := 0
+	for ip, blockTime := range blockEvents {
+		unblockTime, hasUnblock := unblockEvents[ip]
+		if hasUnblock && unblockTime > blockTime {
+			if _, found := blocked[ip]; found {
+				delete(blocked, ip)
+				removed++
+			}
+			delete(unblockEvents, ip)
+			continue
+		}
+		if previous, found := blocked[ip]; !found || previous != blockTime {
+			blocked[ip] = blockTime
+			added++
+		}
+		delete(unblockEvents, ip)
+	}
+	for ip := range unblockEvents {
+		if _, found := blocked[ip]; found {
+			delete(blocked, ip)
+			removed++
+		}
+	}
+	return added, removed
 }
 
 func (rt *nodeRuntime) pruneBlockedIPsLocked(now int64) (int, int) {

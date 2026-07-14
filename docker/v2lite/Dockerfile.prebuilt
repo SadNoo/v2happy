@@ -1,0 +1,18 @@
+ARG RUNTIME_FILES_IMAGE=sadno/v2lite:8.0
+FROM ${RUNTIME_FILES_IMAGE} AS runtime-files
+
+FROM debian:11-slim
+
+COPY --from=runtime-files /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=runtime-files /usr/share/zoneinfo /usr/share/zoneinfo
+COPY dist/v2happy /usr/local/bin/v2happy
+COPY dist/v2happy-config /usr/local/bin/v2happy-config
+COPY docker/v2lite/entrypoint.sh /entrypoint.sh
+
+RUN chmod +x /entrypoint.sh /usr/local/bin/v2happy /usr/local/bin/v2happy-config \
+    && mkdir -p /etc/v2happy
+
+ENV GOGC=20
+ENV GODEBUG=madvdontneed=1,scavengepercent=10
+
+ENTRYPOINT ["/entrypoint.sh"]
