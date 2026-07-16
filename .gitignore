@@ -1,3 +1,6 @@
 *.DS_Store
 bazel-*
 .idea
+
+# Local credentials must never enter Git history or Docker build contexts.
+.private/

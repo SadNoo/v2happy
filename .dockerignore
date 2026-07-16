@@ -1,0 +1,6 @@
+.git
+.private
+._*
+.DS_Store
+bazel-*
+.idea
