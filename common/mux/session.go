@@ -10,15 +10,17 @@ import (
 
 type SessionManager struct {
 	sync.RWMutex
-	sessions map[uint16]*Session
-	count    uint16
-	closed   bool
+	sessions     map[uint16]*Session
+	reservations map[uint16]struct{}
+	count        uint16
+	closed       bool
 }
 
 func NewSessionManager() *SessionManager {
 	return &SessionManager{
-		count:    0,
-		sessions: make(map[uint16]*Session, 16),
+		count:        0,
+		sessions:     make(map[uint16]*Session, 16),
+		reservations: make(map[uint16]struct{}, 16),
 	}
 }
 
@@ -70,10 +72,63 @@ func (m *SessionManager) Add(s *Session) bool {
 	if _, found := m.sessions[s.ID]; found {
 		return false
 	}
+	if _, found := m.reservations[s.ID]; found {
+		return false
+	}
 
 	m.count++
+	s.parent = m
 	m.sessions[s.ID] = s
 	return true
+}
+
+// reserve prevents a remotely supplied session ID from being reused while the
+// corresponding outbound link is being created.
+func (m *SessionManager) reserve(id uint16) bool {
+	m.Lock()
+	defer m.Unlock()
+
+	if m.closed {
+		return false
+	}
+	if _, found := m.sessions[id]; found {
+		return false
+	}
+	if _, found := m.reservations[id]; found {
+		return false
+	}
+
+	m.reservations[id] = struct{}{}
+	return true
+}
+
+// activate replaces a session ID reservation with the live session.
+func (m *SessionManager) activate(s *Session) bool {
+	m.Lock()
+	defer m.Unlock()
+
+	if m.closed {
+		return false
+	}
+	if _, found := m.reservations[s.ID]; !found {
+		return false
+	}
+	if _, found := m.sessions[s.ID]; found {
+		return false
+	}
+
+	delete(m.reservations, s.ID)
+	m.count++
+	s.parent = m
+	m.sessions[s.ID] = s
+	return true
+}
+
+func (m *SessionManager) releaseReservation(id uint16) {
+	m.Lock()
+	defer m.Unlock()
+
+	delete(m.reservations, id)
 }
 
 func (m *SessionManager) Remove(id uint16) {
@@ -111,7 +166,7 @@ func (m *SessionManager) CloseIfNoSession() bool {
 		return true
 	}
 
-	if len(m.sessions) != 0 {
+	if len(m.sessions) != 0 || len(m.reservations) != 0 {
 		return false
 	}
 
@@ -121,21 +176,30 @@ func (m *SessionManager) CloseIfNoSession() bool {
 
 func (m *SessionManager) Close() error {
 	m.Lock()
-	defer m.Unlock()
-
 	if m.closed {
+		m.Unlock()
 		return nil
 	}
 
 	m.closed = true
-
-	for _, s := range m.sessions {
-		common.Close(s.input)
-		common.Close(s.output)
-	}
-
+	sessions := m.sessions
 	m.sessions = nil
+	m.reservations = nil
+	m.Unlock()
+
+	for _, s := range sessions {
+		_ = s.Close()
+	}
 	return nil
+}
+
+func interruptAndClose(object interface{}) {
+	if interruptible, ok := object.(common.Interruptible); ok {
+		interruptible.Interrupt()
+	}
+	if closable, ok := object.(common.Closable); ok {
+		_ = closable.Close()
+	}
 }
 
 // Session represents a client connection in a Mux connection.
@@ -145,13 +209,18 @@ type Session struct {
 	parent       *SessionManager
 	ID           uint16
 	transferType protocol.TransferType
+	closeOnce    sync.Once
 }
 
 // Close closes all resources associated with this session.
 func (s *Session) Close() error {
-	common.Close(s.output)
-	common.Close(s.input)
-	s.parent.Remove(s.ID)
+	s.closeOnce.Do(func() {
+		interruptAndClose(s.input)
+		interruptAndClose(s.output)
+		if s.parent != nil {
+			s.parent.Remove(s.ID)
+		}
+	})
 	return nil
 }
 

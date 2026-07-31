@@ -33,9 +33,9 @@ var (
 	 */
 	_ = func() error {
 
-		flag.Var(&configFiles, "config", "Config file for V2Ray. Multiple assign is accepted (only json). Latter ones overrides the former ones.")
+		flag.Var(&configFiles, "config", "Config file for V2Lite. Exactly one JSON config is supported.")
 		flag.Var(&configFiles, "c", "Short alias of -config")
-		flag.StringVar(&configDir, "confdir", "", "A dir with multiple json config")
+		flag.StringVar(&configDir, "confdir", "", "A directory that must contain exactly one JSON config")
 
 		return nil
 	}()
@@ -75,6 +75,9 @@ func getConfigFilePath() (cmdarg.Arg, error) {
 		readConfDir(envConfDir)
 	}
 
+	if err := validateConfigFileCount(configFiles); err != nil {
+		return nil, err
+	}
 	if len(configFiles) > 0 {
 		return configFiles, nil
 	}
@@ -94,6 +97,13 @@ func getConfigFilePath() (cmdarg.Arg, error) {
 
 	log.Println("Using config from STDIN")
 	return cmdarg.Arg{"stdin:"}, nil
+}
+
+func validateConfigFileCount(files cmdarg.Arg) error {
+	if len(files) > 1 {
+		return fmt.Errorf("v2lite requires exactly one config file, got %d", len(files))
+	}
+	return nil
 }
 
 func GetConfigFormat() string {

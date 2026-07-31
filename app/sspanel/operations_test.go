@@ -1,9 +1,11 @@
+//go:build !confonly
 // +build !confonly
 
 package sspanel
 
 import (
 	"context"
+	"database/sql"
 	"database/sql/driver"
 	"errors"
 	"os"
@@ -14,7 +16,79 @@ import (
 	"time"
 
 	"github.com/go-sql-driver/mysql"
+
+	appStats "v2ray.com/core/app/stats"
+	v2net "v2ray.com/core/common/net"
+	"v2ray.com/core/common/protocol"
+	"v2ray.com/core/common/sspanelruntime"
+	"v2ray.com/core/features/routing"
+	coreProxy "v2ray.com/core/proxy"
+	"v2ray.com/core/transport/internet"
 )
+
+type testInbound struct {
+	removed []string
+}
+
+func (*testInbound) Network() []v2net.Network { return []v2net.Network{v2net.Network_TCP} }
+
+func (*testInbound) Process(context.Context, v2net.Network, internet.Connection, routing.Dispatcher) error {
+	return nil
+}
+
+func (*testInbound) AddUser(context.Context, *protocol.MemoryUser) error { return nil }
+
+func (i *testInbound) RemoveUser(_ context.Context, email string) error {
+	i.removed = append(i.removed, email)
+	return nil
+}
+
+type testInboundHandler struct {
+	inbound coreProxy.Inbound
+}
+
+func (*testInboundHandler) Start() error { return nil }
+func (*testInboundHandler) Close() error { return nil }
+func (*testInboundHandler) Tag() string  { return "test-inbound" }
+func (*testInboundHandler) GetRandomInboundProxy() (interface{}, v2net.Port, int) {
+	return nil, 0, 0
+}
+func (h *testInboundHandler) GetInbound() coreProxy.Inbound { return h.inbound }
+
+type closeTrackingDriver struct{}
+
+func (closeTrackingDriver) Open(string) (driver.Conn, error) {
+	return nil, errors.New("direct driver open is not supported")
+}
+
+type closeTrackingConnector struct {
+	closed *int32
+}
+
+func (c *closeTrackingConnector) Connect(context.Context) (driver.Conn, error) {
+	return &closeTrackingConn{closed: c.closed}, nil
+}
+
+func (*closeTrackingConnector) Driver() driver.Driver { return closeTrackingDriver{} }
+
+type closeTrackingConn struct {
+	closed *int32
+}
+
+func (*closeTrackingConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("prepare is not supported")
+}
+
+func (c *closeTrackingConn) Close() error {
+	atomic.AddInt32(c.closed, 1)
+	return nil
+}
+
+func (*closeTrackingConn) Begin() (driver.Tx, error) {
+	return nil, errors.New("transactions are not supported")
+}
+
+func (*closeTrackingConn) Ping(context.Context) error { return nil }
 
 func TestDatabaseBackoff(t *testing.T) {
 	rt := &nodeRuntime{}
@@ -96,6 +170,31 @@ func TestUserConnectionLimitIsAtomic(t *testing.T) {
 	rt.removeActiveConnection(42)
 	if !rt.tryAddActiveConnection(42, limit) {
 		t.Fatal("released connection slot was not reusable")
+	}
+}
+
+func TestConnectionAdmissionRejectsRemovedUser(t *testing.T) {
+	app := &App{
+		nodes:     make(map[int]*nodeRuntime),
+		nodeOrder: []int{1},
+	}
+	rt := newNodeRuntime(app, 1, false)
+	app.nodes[1] = rt
+	user := panelUser{ID: 42}
+	rt.storeUsers([]panelUser{user})
+
+	const email = "sspanel-user-42"
+	if reason := app.TryRecordConnectionOpen(email); reason != "" {
+		t.Fatalf("active user rejected: %s", reason)
+	}
+	app.RecordConnectionClose(email)
+
+	rt.storeUsers(nil)
+	if reason := app.TryRecordConnectionOpen(email); reason != "user_inactive" {
+		t.Fatalf("removed user rejection=%q, want user_inactive", reason)
+	}
+	if got := rt.activeConnectionCount(user.ID); got != 0 {
+		t.Fatalf("removed user active connections=%d, want 0", got)
 	}
 }
 
@@ -202,5 +301,434 @@ func TestIntegerFromEnv(t *testing.T) {
 	os.Setenv(name, "1001")
 	if got := integerFromEnv(name, 100, 0, 1000); got != 100 {
 		t.Fatalf("fallback integer=%d, want 100", got)
+	}
+}
+
+func TestUserSnapshotRetriesPublishAfterInboundFailure(t *testing.T) {
+	app := &App{ctx: context.Background()}
+	rt := newNodeRuntime(app, 1, false)
+	oldUser := panelUser{ID: 1, UplinkCounterName: "old-uplink", DownlinkCounterName: "old-downlink"}
+	oldSettings := vmessNodeSettings{Port: 2443, Network: "tcp"}
+	rt.users[oldUser.ID] = oldUser
+	rt.admissionUsers[oldUser.ID] = struct{}{}
+	rt.cachedUsers = []panelUser{oldUser}
+	rt.userListSignature = "old"
+	rt.inboundSettings = oldSettings
+	rt.inboundSignature = inboundFingerprint(oldSettings, []panelUser{oldUser})
+
+	newUser := panelUser{
+		ID:                  2,
+		Passwd:              "database-secret",
+		DisconnectIP:        "203.0.113.2",
+		VmessEmail:          "sspanel-user-2",
+		VmessUUID:           "22222222-2222-2222-2222-222222222222",
+		UplinkCounterName:   "new-uplink",
+		DownlinkCounterName: "new-downlink",
+	}
+	pending := userSnapshot{users: []panelUser{newUser}, signature: "new", changed: true}
+
+	if _, err := rt.applyUserSnapshot(vmessNodeSettings{Port: 70000, Network: "tcp"}, pending); err == nil {
+		t.Fatal("invalid inbound unexpectedly succeeded")
+	}
+	if rt.userListSignature != "old" || len(rt.cachedUsers) != 1 || rt.cachedUsers[0].ID != oldUser.ID {
+		t.Fatal("failed inbound published the pending cache or signature")
+	}
+	if _, ok := rt.users[oldUser.ID]; !ok {
+		t.Fatal("failed inbound replaced the active runtime user snapshot")
+	}
+	if _, ok := rt.admissionUsers[oldUser.ID]; ok {
+		t.Fatal("failed inbound re-authorized a user removed by the pending snapshot")
+	}
+	if _, ok := rt.admissionUsers[newUser.ID]; ok {
+		t.Fatal("failed inbound left the pending user authorized")
+	}
+	if !rt.admissionPaused {
+		t.Fatal("failed inbound did not preserve the fail-closed admission state")
+	}
+
+	rolledBack := userSnapshot{users: rt.cachedUsers, signature: "old"}
+	if _, err := rt.applyUserSnapshot(oldSettings, rolledBack); err != nil {
+		t.Fatal("restoring the previous database snapshot failed:", err)
+	}
+	if _, ok := rt.admissionUsers[oldUser.ID]; !ok {
+		t.Fatal("database rollback to the active snapshot did not resume admission")
+	}
+	if rt.admissionPaused {
+		t.Fatal("database rollback left admission paused")
+	}
+
+	settings := vmessNodeSettings{Port: 443, Network: "tcp"}
+	rt.inboundSignature = inboundFingerprint(settings, pending.users)
+	if _, err := rt.applyUserSnapshot(settings, pending); err != nil {
+		t.Fatal("retrying the pending user snapshot failed:", err)
+	}
+	if rt.userListSignature != "new" || len(rt.cachedUsers) != 1 || rt.cachedUsers[0].ID != newUser.ID {
+		t.Fatal("successful retry did not publish the pending cache and signature")
+	}
+	if rt.cachedUsers[0].Passwd != "" {
+		t.Fatal("published cache retained the database password material")
+	}
+	if _, ok := rt.users[newUser.ID]; !ok {
+		t.Fatal("successful retry did not publish the runtime user snapshot")
+	}
+	if _, ok := rt.admissionUsers[newUser.ID]; !ok {
+		t.Fatal("successful retry did not publish the admission snapshot")
+	}
+	if _, ok := rt.admissionUsers[oldUser.ID]; ok {
+		t.Fatal("successful retry left the old user authorized")
+	}
+	if _, ok := rt.disconnected[newUser.ID]["203.0.113.2"]; !ok {
+		t.Fatal("successful retry did not publish the user policy snapshot")
+	}
+}
+
+func TestConnectionAdmissionUsesAtomicUserPolicySnapshot(t *testing.T) {
+	app := &App{
+		nodes:          make(map[int]*nodeRuntime),
+		nodeOrder:      []int{1},
+		lifecycleState: appLifecycleRunning,
+	}
+	rt := newNodeRuntime(app, 1, false)
+	app.nodes[1] = rt
+	blockedUser := panelUser{ID: 42, DisconnectIP: "203.0.113.42"}
+	rt.storeUsers([]panelUser{blockedUser})
+
+	const iterations = 2000
+	errCh := make(chan error, 1)
+	var workers sync.WaitGroup
+	workers.Add(3)
+	go func() {
+		defer workers.Done()
+		for index := 0; index < iterations; index++ {
+			rt.storeUsers([]panelUser{blockedUser})
+			rt.storeUsers(nil)
+		}
+	}()
+	for worker := 0; worker < 2; worker++ {
+		go func() {
+			defer workers.Done()
+			for index := 0; index < iterations; index++ {
+				reason, release := app.TryAdmitConnection("sspanel-user-42", "203.0.113.42", "example.com", 443)
+				if release != nil {
+					release()
+				}
+				if reason != "disconnect_ip" && reason != "user_inactive" {
+					select {
+					case errCh <- errors.New("observed torn user and policy snapshot"):
+					default:
+					}
+					return
+				}
+			}
+		}()
+	}
+	workers.Wait()
+	select {
+	case err := <-errCh:
+		t.Fatal(err)
+	default:
+	}
+}
+
+func TestRemovedUserRetiresWhenRuntimeStateStillExists(t *testing.T) {
+	tests := []struct {
+		name  string
+		setup func(*testing.T, *nodeRuntime, panelUser)
+	}{
+		{
+			name: "traffic counter exists without cursor",
+			setup: func(t *testing.T, rt *nodeRuntime, user panelUser) {
+				manager, err := appStats.NewManager(context.Background(), &appStats.Config{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := manager.RegisterCounter(user.UplinkCounterName); err != nil {
+					t.Fatal(err)
+				}
+				rt.app.statsManager = manager
+			},
+		},
+		{
+			name: "active connection exists",
+			setup: func(_ *testing.T, rt *nodeRuntime, user panelUser) {
+				rt.activeConns[user.ID] = 1
+			},
+		},
+		{
+			name: "traffic cursor exists",
+			setup: func(_ *testing.T, rt *nodeRuntime, user panelUser) {
+				rt.lastTraffic[user.ID] = trafficPair{Uplink: 10}
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			app := &App{}
+			rt := newNodeRuntime(app, 1, false)
+			user := panelUser{ID: 42, UplinkCounterName: "user-uplink", DownlinkCounterName: "user-downlink"}
+			rt.users[user.ID] = user
+			test.setup(t, rt, user)
+
+			rt.storeUsers(nil)
+
+			if _, ok := rt.retiringUsers[user.ID]; !ok {
+				t.Fatal("removed user with live runtime state was not retired")
+			}
+			if _, ok := rt.users[user.ID]; ok {
+				t.Fatal("removed user remained authorized in the active runtime snapshot")
+			}
+		})
+	}
+}
+
+func TestRemovedUserAuthorizationAndCounterLifetimesAreSeparate(t *testing.T) {
+	manager, err := appStats.NewManager(context.Background(), &appStats.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := &App{statsManager: manager}
+	rt := newNodeRuntime(app, 1, false)
+	user := panelUser{
+		ID:                  42,
+		VmessEmail:          "sspanel-user-42",
+		VmessUUID:           "42424242-4242-4242-4242-424242424242",
+		UplinkCounterName:   "user-uplink",
+		DownlinkCounterName: "user-downlink",
+	}
+	if _, err := manager.RegisterCounter(user.UplinkCounterName); err != nil {
+		t.Fatal(err)
+	}
+	rt.users[user.ID] = compactTrafficUser(user)
+	rt.inboundUsers = cloneInboundUsers([]panelUser{user})
+	settings := vmessNodeSettings{Port: 443, Network: "tcp"}
+	rt.inboundSettings = settings
+	rt.inboundSignature = inboundFingerprint(settings, []panelUser{user})
+	validator := &testInbound{}
+	rt.inboundHandler = &testInboundHandler{inbound: validator}
+
+	empty := userSnapshot{users: []panelUser{}, signature: "empty", changed: true}
+	if _, err := rt.applyUserSnapshot(settings, empty); err != nil {
+		t.Fatal("removing user failed:", err)
+	}
+	if len(validator.removed) != 1 || validator.removed[0] != user.VmessEmail {
+		t.Fatal("removed user was not revoked from the VMess validator")
+	}
+	if _, ok := rt.users[user.ID]; ok {
+		t.Fatal("removed user remained in the active runtime user snapshot")
+	}
+	if _, ok := rt.retiringUsers[user.ID]; !ok {
+		t.Fatal("removed user was not retained for final traffic collection")
+	}
+	if manager.GetCounter(user.UplinkCounterName) == nil {
+		t.Fatal("revoking authorization prematurely removed the traffic counter")
+	}
+}
+
+func TestCloseWaitsForInFlightWorkAndIsIdempotent(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	app := &App{ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	started := make(chan struct{})
+	finished := make(chan struct{})
+	app.loopWG.Add(1)
+	go func() {
+		defer app.loopWG.Done()
+		close(started)
+		<-ctx.Done()
+		close(finished)
+	}()
+	<-started
+
+	if err := app.Close(); err != nil {
+		t.Fatal("first close failed:", err)
+	}
+	select {
+	case <-finished:
+	default:
+		t.Fatal("Close returned before in-flight work exited")
+	}
+	if err := app.Close(); err != nil {
+		t.Fatal("second close failed:", err)
+	}
+}
+
+func TestCloseWaitsForStartingWorkAndAdmissionFailsClosed(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	app := &App{
+		ctx:          ctx,
+		cancel:       cancel,
+		done:         make(chan struct{}),
+		nodes:        make(map[int]*nodeRuntime),
+		nodeOrder:    []int{1},
+		maxUserConns: 10,
+	}
+	rt := newNodeRuntime(app, 1, false)
+	app.nodes[1] = rt
+	rt.storeUsers([]panelUser{{ID: 42}})
+	if err := app.beginStart(); err != nil {
+		t.Fatal(err)
+	}
+	sspanelruntime.SetHook(app)
+	defer sspanelruntime.ClearHook(app)
+	reason, release := sspanelruntime.TryAdmitConnection("sspanel-user-42", "203.0.113.42:1234", "example.com", 443)
+	if release != nil {
+		release()
+	}
+	if reason != "service_starting" {
+		app.loopWG.Done()
+		t.Fatalf("admission during Start=%q, want service_starting", reason)
+	}
+
+	closeResult := make(chan error, 1)
+	go func() { closeResult <- app.Close() }()
+	deadline := time.Now().Add(time.Second)
+	for {
+		app.lifecycleAccess.RLock()
+		closing := app.lifecycleState == appLifecycleClosing
+		app.lifecycleAccess.RUnlock()
+		if closing {
+			break
+		}
+		if time.Now().After(deadline) {
+			app.loopWG.Done()
+			t.Fatal("Close did not enter the closing state")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	reason, release = sspanelruntime.TryAdmitConnection("sspanel-user-42", "203.0.113.42:1234", "example.com", 443)
+	if release != nil {
+		release()
+	}
+	if reason != "service_closing" {
+		app.loopWG.Done()
+		t.Fatalf("admission during Close=%q, want service_closing", reason)
+	}
+	select {
+	case err := <-closeResult:
+		t.Fatalf("Close returned before starting work exited: %v", err)
+	default:
+	}
+
+	app.loopWG.Done()
+	select {
+	case err := <-closeResult:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Close did not finish after starting work exited")
+	}
+}
+
+func TestAdmissionReleaseRemainsBoundAcrossHookSwap(t *testing.T) {
+	newRunningApp := func() (*App, *nodeRuntime) {
+		app := &App{
+			nodes:          make(map[int]*nodeRuntime),
+			nodeOrder:      []int{1},
+			lifecycleState: appLifecycleRunning,
+			maxUserConns:   10,
+		}
+		rt := newNodeRuntime(app, 1, false)
+		app.nodes[1] = rt
+		rt.storeUsers([]panelUser{{ID: 42}})
+		return app, rt
+	}
+	firstApp, firstRuntime := newRunningApp()
+	secondApp, secondRuntime := newRunningApp()
+	sspanelruntime.SetHook(firstApp)
+	defer sspanelruntime.ClearHook(firstApp)
+	defer sspanelruntime.ClearHook(secondApp)
+	boundContext := sspanelruntime.ContextWithCurrentHook(context.Background())
+
+	reason, release := sspanelruntime.TryAdmitConnectionFromContext(boundContext, "sspanel-user-42", "203.0.113.42:1234", "example.com", 443)
+	if reason != "" || release == nil {
+		t.Fatalf("initial admission=(%q, %v), want success with release", reason, release != nil)
+	}
+	if got := firstRuntime.activeConnectionCount(42); got != 1 {
+		t.Fatalf("first hook active connections=%d, want 1", got)
+	}
+
+	sspanelruntime.SetHook(secondApp)
+	logicalReason, logicalRelease := sspanelruntime.TryAdmitConnectionFromContext(boundContext, "sspanel-user-42", "203.0.113.42:1234", "example.net", 443)
+	if logicalReason != "" || logicalRelease == nil {
+		t.Fatalf("bound logical admission=(%q, %v), want success with release", logicalReason, logicalRelease != nil)
+	}
+	if got := firstRuntime.activeConnectionCount(42); got != 2 {
+		t.Fatalf("bound context used the wrong hook: first active=%d, want 2", got)
+	}
+	if got := secondRuntime.activeConnectionCount(42); got != 0 {
+		t.Fatalf("bound context used replacement hook: second active=%d", got)
+	}
+	sspanelruntime.RecordAliveIPFromContext(boundContext, "sspanel-user-42", "203.0.113.42:1234")
+	if _, found := firstRuntime.aliveIPs[42]["203.0.113.42"]; !found {
+		t.Fatal("bound context did not record alive IP on the accepting hook")
+	}
+	if _, found := secondRuntime.aliveIPs[42]["203.0.113.42"]; found {
+		t.Fatal("bound context recorded alive IP on the replacement hook")
+	}
+	release()
+	release()
+	logicalRelease()
+	logicalRelease()
+	if got := firstRuntime.activeConnectionCount(42); got != 0 {
+		t.Fatalf("release did not decrement accepting hook: got %d", got)
+	}
+	if got := secondRuntime.activeConnectionCount(42); got != 0 {
+		t.Fatalf("release was misattributed to replacement hook: got %d", got)
+	}
+
+	sspanelruntime.ClearHook(secondApp)
+	missingHookContext := sspanelruntime.ContextWithCurrentHook(context.Background())
+	sspanelruntime.SetHook(secondApp)
+	missingReason, missingRelease := sspanelruntime.TryAdmitConnectionFromContext(missingHookContext, "sspanel-user-42", "203.0.113.42:1234", "example.org", 443)
+	if missingRelease != nil {
+		missingRelease()
+	}
+	if missingReason != "service_unavailable" {
+		t.Fatalf("connection bound without a hook switched authority: got %q", missingReason)
+	}
+}
+
+func TestInitialSyncFailureCleanupClosesDBAndClearsHook(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	var closed int32
+	db := sql.OpenDB(&closeTrackingConnector{closed: &closed})
+	if err := db.Ping(); err != nil {
+		t.Fatal("opening tracking database:", err)
+	}
+	app := &App{
+		ctx:          ctx,
+		cancel:       cancel,
+		db:           db,
+		done:         make(chan struct{}),
+		nodes:        make(map[int]*nodeRuntime),
+		nodeOrder:    []int{1},
+		maxUserConns: 10,
+	}
+	rt := newNodeRuntime(app, 1, false)
+	app.nodes[1] = rt
+	sspanelruntime.SetHook(app)
+	defer sspanelruntime.ClearHook(app)
+	defer db.Close()
+	sspanelruntime.RecordConnectionOpen("sspanel-user-7")
+	if got := rt.activeConnectionCount(7); got != 1 {
+		t.Fatalf("active connections before cleanup=%d, want 1", got)
+	}
+
+	app.cleanupStartFailure()
+	app.cleanupStartFailure()
+
+	if got := atomic.LoadInt32(&closed); got != 1 {
+		t.Fatalf("database close count=%d, want 1", got)
+	}
+	select {
+	case <-ctx.Done():
+	default:
+		t.Fatal("startup cleanup did not cancel the app context")
+	}
+	sspanelruntime.RecordConnectionOpen("sspanel-user-7")
+	if got := rt.activeConnectionCount(7); got != 1 {
+		t.Fatalf("cleared hook still recorded a connection: got %d, want 1", got)
 	}
 }

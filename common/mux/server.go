@@ -114,6 +114,20 @@ func (w *ServerWorker) handleStatusKeepAlive(meta *FrameMetadata, reader *buf.Bu
 
 func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata, reader *buf.BufferedReader) error {
 	newError("received request for ", meta.Target).WriteToLog(session.ExportIDToError(ctx))
+	if meta.Target.Network != net.Network_TCP {
+		newError("rejected non-TCP mux target in TCP-only build: ", meta.Target).AtInfo().WriteToLog(session.ExportIDToError(ctx))
+		return w.rejectNewSession(meta, reader)
+	}
+	if !w.sessionManager.reserve(meta.SessionID) {
+		return w.rejectNewSession(meta, reader)
+	}
+	reserved := true
+	defer func() {
+		if reserved {
+			w.sessionManager.releaseReservation(meta.SessionID)
+		}
+	}()
+
 	var email string
 	var source net.Destination
 	if inbound := session.InboundFromContext(ctx); inbound != nil {
@@ -122,8 +136,14 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
 			email = inbound.User.Email
 		}
 	}
+	releaseConnection := func() {}
 	if email != "" {
-		if rejectReason := sspanelruntime.RejectDestinationReason(email, meta.Target.Address.String(), meta.Target.Port.Value()); rejectReason != "" {
+		remoteAddr := ""
+		if source.IsValid() {
+			remoteAddr = source.Address.String()
+		}
+		rejectReason, release := sspanelruntime.TryAdmitConnectionFromContext(ctx, email, remoteAddr, meta.Target.Address.String(), meta.Target.Port.Value())
+		if rejectReason != "" {
 			log.Record(&log.AccessMessage{
 				From:   source,
 				To:     meta.Target,
@@ -133,21 +153,8 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
 			})
 			return w.rejectNewSession(meta, reader)
 		}
-		if rejectReason := sspanelruntime.TryRecordConnectionOpen(email); rejectReason != "" {
-			log.Record(&log.AccessMessage{
-				From:   source,
-				To:     meta.Target,
-				Status: log.AccessRejected,
-				Reason: "Rejected by SSPanel " + rejectReason,
-				Email:  email,
-			})
-			return w.rejectNewSession(meta, reader)
-		}
-	}
-	counted := email != ""
-	releaseConnection := func() {
-		if counted {
-			sspanelruntime.RecordConnectionClose(email)
+		if release != nil {
+			releaseConnection = release
 		}
 	}
 	{
@@ -155,10 +162,10 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
 			To:     meta.Target,
 			Status: log.AccessAccepted,
 			Reason: "",
+			Email:  email,
 		}
-		if inbound := session.InboundFromContext(ctx); inbound != nil && inbound.Source.IsValid() {
-			msg.From = inbound.Source
-			msg.Email = inbound.User.Email
+		if source.IsValid() {
+			msg.From = source
 		}
 		ctx = log.ContextWithAccessMessage(ctx, msg)
 	}
@@ -177,15 +184,13 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
 		ID:           meta.SessionID,
 		transferType: protocol.TransferTypeStream,
 	}
-	if meta.Target.Network == net.Network_UDP {
-		s.transferType = protocol.TransferTypePacket
-	}
-	if !w.sessionManager.Add(s) {
+	if !w.sessionManager.activate(s) {
 		releaseConnection()
 		common.Close(link.Reader)
 		common.Close(link.Writer)
 		return w.rejectNewSession(meta, reader)
 	}
+	reserved = false
 	go handle(ctx, s, w.link.Writer, releaseConnection)
 	if !meta.Option.Has(OptionData) {
 		return nil
@@ -286,8 +291,21 @@ func (w *ServerWorker) handleFrame(ctx context.Context, reader *buf.BufferedRead
 func (w *ServerWorker) run(ctx context.Context) {
 	input := w.link.Reader
 	reader := &buf.BufferedReader{Reader: input}
+	stopped := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			common.Interrupt(input)
+		case <-stopped:
+		}
+	}()
 
-	defer w.sessionManager.Close()
+	defer func() {
+		close(stopped)
+		common.Interrupt(input)
+		w.sessionManager.Close()
+		common.Close(w.link.Writer)
+	}()
 
 	for {
 		select {
@@ -296,9 +314,8 @@ func (w *ServerWorker) run(ctx context.Context) {
 		default:
 			err := w.handleFrame(ctx, reader)
 			if err != nil {
-				if errors.Cause(err) != io.EOF {
+				if ctx.Err() == nil && errors.Cause(err) != io.EOF {
 					newError("unexpected EOF").Base(err).WriteToLog(session.ExportIDToError(ctx))
-					common.Interrupt(input)
 				}
 				return
 			}

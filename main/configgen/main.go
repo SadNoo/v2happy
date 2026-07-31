@@ -70,6 +70,11 @@ type generatedConfig struct {
 
 type envLookup func(string) string
 
+type configEnvParser struct {
+	getenv envLookup
+	err    error
+}
+
 func main() {
 	output := flag.String("output", "/etc/v2happy/config.json", "configuration output path")
 	printRedacted := flag.Bool("print-redacted", false, "print a redacted configuration")
@@ -98,7 +103,8 @@ func buildConfig(getenv envLookup) (generatedConfig, error) {
 	if err != nil {
 		return generatedConfig{}, err
 	}
-	return generatedConfig{
+	parser := configEnvParser{getenv: getenv}
+	config := generatedConfig{
 		Log: logConfig{
 			Access:   valueOrDefault(firstEnv(getenv, "ACCESS_LOG"), "none"),
 			Error:    firstEnv(getenv, "ERROR_LOG"),
@@ -107,49 +113,61 @@ func buildConfig(getenv envLookup) (generatedConfig, error) {
 		SSPanel: panelConfig{
 			NodeID:             nodeIDs[0],
 			NodeIDs:            nodeIDs,
-			CheckRate:          numberEnv(getenv, 60, "CHECK_RATE", "checkRate"),
-			SpeedTestCheckRate: numberEnv(getenv, 0, "SpeedTestCheckRate", "SPEEDTEST_CHECK_RATE", "speedtest"),
+			CheckRate:          parser.number(60, "CHECK_RATE", "checkRate"),
+			SpeedTestCheckRate: parser.number(0, "SpeedTestCheckRate", "SPEEDTEST_CHECK_RATE", "speedtest"),
 			PanelURL:           firstEnv(getenv, "PANEL_URL", "panelUrl"),
 			PanelKey:           firstEnv(getenv, "PANEL_KEY", "panelKey"),
-			DownWithPanel:      numberEnv(getenv, 0, "downWithPanel", "DOWN_WITH_PANEL"),
+			DownWithPanel:      parser.number(0, "downWithPanel", "DOWN_WITH_PANEL"),
 			MuRegex:            firstEnv(getenv, "MU_REGEX", "mu_regex"),
 			MuSuffix:           firstEnv(getenv, "MU_SUFFIX", "mu_suffix"),
 			MySQL: mysqlConfig{
 				Host:     firstEnv(getenv, "MYSQLHOST"),
-				Port:     numberEnv(getenv, 3306, "MYSQLPORT"),
+				Port:     parser.number(3306, "MYSQLPORT"),
 				User:     firstEnv(getenv, "MYSQLUSR"),
 				Password: firstEnv(getenv, "MYSQLPASSWD"),
 				DBName:   firstEnv(getenv, "MYSQLDBNAME"),
 			},
 			PanelType:           valueOrDefault(firstEnv(getenv, "PANELTYPE"), "0"),
-			UseMySQL:            numberEnv(getenv, 1, "usemysql", "USEMYSQL"),
+			UseMySQL:            parser.number(1, "usemysql", "USEMYSQL"),
 			CFKey:               firstEnv(getenv, "CF_KEY", "cf_key"),
 			CFEmail:             firstEnv(getenv, "CF_EMAIL", "cf_email"),
-			ProxyTCP:            boolEnv(getenv, "PROXY_TCP", "proxy_tcp"),
+			ProxyTCP:            parser.boolean("PROXY_TCP", "proxy_tcp"),
 			AliKey:              firstEnv(getenv, "ALI_KEY", "ali_key"),
 			AliSecret:           firstEnv(getenv, "ALI_SECRET", "ali_secret"),
-			CacheDurationSec:    numberEnv(getenv, 0, "CACHE_DURATION_SEC", "cache_duration_sec"),
+			CacheDurationSec:    parser.number(0, "CACHE_DURATION_SEC", "cache_duration_sec"),
 			HTMLPath:            firstEnv(getenv, "HTML_PATH", "html_path"),
-			TrafficReportSec:    numberEnv(getenv, 60, "TRAFFIC_REPORT_SEC", "trafficReportSec"),
-			AliveIPReportSec:    numberEnv(getenv, 60, "ALIVE_IP_REPORT_SEC", "aliveIpReportSec"),
-			NodeReportSec:       numberEnv(getenv, 60, "NODE_REPORT_SEC", "nodeReportSec"),
-			OnlineReportSec:     numberEnv(getenv, 60, "ONLINE_REPORT_SEC", "onlineReportSec"),
-			MemoryReportSec:     numberEnv(getenv, 60, "MEMORY_REPORT_SEC", "memoryReportSec"),
-			DetectRuleMaxCount:  numberEnv(getenv, 1000, "DETECT_RULE_MAX_COUNT", "detectRuleMaxCount"),
-			DetectRuleMaxLength: numberEnv(getenv, 2048, "DETECT_RULE_MAX_LENGTH", "detectRuleMaxLength"),
-			ForceMemoryRelease:  boolEnv(getenv, "FORCE_MEMORY_RELEASE", "forceMemoryRelease"),
+			TrafficReportSec:    parser.number(60, "TRAFFIC_REPORT_SEC", "trafficReportSec"),
+			AliveIPReportSec:    parser.number(60, "ALIVE_IP_REPORT_SEC", "aliveIpReportSec"),
+			NodeReportSec:       parser.number(60, "NODE_REPORT_SEC", "nodeReportSec"),
+			OnlineReportSec:     parser.number(60, "ONLINE_REPORT_SEC", "onlineReportSec"),
+			MemoryReportSec:     parser.number(60, "MEMORY_REPORT_SEC", "memoryReportSec"),
+			DetectRuleMaxCount:  parser.number(1000, "DETECT_RULE_MAX_COUNT", "detectRuleMaxCount"),
+			DetectRuleMaxLength: parser.number(2048, "DETECT_RULE_MAX_LENGTH", "detectRuleMaxLength"),
+			ForceMemoryRelease:  parser.boolean("FORCE_MEMORY_RELEASE", "forceMemoryRelease"),
 		},
 		Outbounds: []outboundConfig{{Protocol: "freedom", Tag: "direct"}},
-	}, nil
+	}
+	if parser.err != nil {
+		return generatedConfig{}, parser.err
+	}
+	if err := validateGeneratedConfig(config); err != nil {
+		return generatedConfig{}, err
+	}
+	return config, nil
 }
 
 func firstEnv(getenv envLookup, names ...string) string {
+	value, _ := firstEnvWithName(getenv, names...)
+	return value
+}
+
+func firstEnvWithName(getenv envLookup, names ...string) (string, string) {
 	for _, name := range names {
 		if value := getenv(name); value != "" {
-			return value
+			return value, name
 		}
 	}
-	return ""
+	return "", ""
 }
 
 func valueOrDefault(value string, fallback string) string {
@@ -159,25 +177,65 @@ func valueOrDefault(value string, fallback string) string {
 	return value
 }
 
-func numberEnv(getenv envLookup, fallback uint64, names ...string) uint64 {
-	value := firstEnv(getenv, names...)
-	if value == "" {
-		return fallback
+func (p *configEnvParser) number(fallback uint64, names ...string) uint64 {
+	value, err := numberEnv(p.getenv, fallback, names...)
+	if err != nil && p.err == nil {
+		p.err = err
 	}
-	parsed, err := strconv.ParseUint(value, 10, 64)
-	if err != nil {
-		return fallback
-	}
-	return parsed
+	return value
 }
 
-func boolEnv(getenv envLookup, names ...string) bool {
-	switch strings.ToLower(firstEnv(getenv, names...)) {
-	case "1", "true", "yes", "on":
-		return true
-	default:
-		return false
+func (p *configEnvParser) boolean(names ...string) bool {
+	value, err := boolEnv(p.getenv, names...)
+	if err != nil && p.err == nil {
+		p.err = err
 	}
+	return value
+}
+
+func numberEnv(getenv envLookup, fallback uint64, names ...string) (uint64, error) {
+	value, name := firstEnvWithName(getenv, names...)
+	if value == "" {
+		return fallback, nil
+	}
+	parsed, err := strconv.ParseUint(strings.TrimSpace(value), 10, 64)
+	if err != nil || parsed > uint64(1<<32-1) {
+		return fallback, fmt.Errorf("invalid %s value %q: expected an unsigned 32-bit integer", name, value)
+	}
+	return parsed, nil
+}
+
+func boolEnv(getenv envLookup, names ...string) (bool, error) {
+	value, name := firstEnvWithName(getenv, names...)
+	if value == "" {
+		return false, nil
+	}
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "1", "true", "yes", "on":
+		return true, nil
+	case "0", "false", "no", "off":
+		return false, nil
+	}
+	return false, fmt.Errorf("invalid %s value %q: expected true/false, 1/0, yes/no, or on/off", name, value)
+}
+
+func validateGeneratedConfig(config generatedConfig) error {
+	if strings.TrimSpace(config.SSPanel.MySQL.Host) == "" {
+		return errors.New("MYSQLHOST is required")
+	}
+	if config.SSPanel.MySQL.Port == 0 || config.SSPanel.MySQL.Port > 65535 {
+		return fmt.Errorf("invalid MYSQLPORT %d: expected a value between 1 and 65535", config.SSPanel.MySQL.Port)
+	}
+	if strings.TrimSpace(config.SSPanel.MySQL.User) == "" {
+		return errors.New("MYSQLUSR is required")
+	}
+	if strings.TrimSpace(config.SSPanel.MySQL.DBName) == "" {
+		return errors.New("MYSQLDBNAME is required")
+	}
+	if config.SSPanel.UseMySQL != 1 {
+		return errors.New("USEMYSQL must be 1; v2lite only supports direct MySQL mode")
+	}
+	return nil
 }
 
 func parseNodeIDs(raw string) ([]uint64, error) {

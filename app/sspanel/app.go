@@ -1,3 +1,4 @@
+//go:build !confonly
 // +build !confonly
 
 package sspanel
@@ -65,15 +66,31 @@ var (
 	errNodeBandwidthLimitReached = errors.New("sspanel node bandwidth limit reached")
 )
 
+type appLifecycleState uint8
+
+const (
+	appLifecycleNew appLifecycleState = iota
+	appLifecycleStarting
+	appLifecycleRunning
+	appLifecycleClosing
+	appLifecycleClosed
+)
+
 type App struct {
 	ctx            context.Context
+	cancel         context.CancelFunc
 	config         *Config
 	db             *sql.DB
 	inboundManager inbound.Manager
 	statsManager   featureStats.Manager
 
-	ticker *time.Ticker
-	done   chan struct{}
+	ticker          *time.Ticker
+	done            chan struct{}
+	loopWG          sync.WaitGroup
+	closeOnce       sync.Once
+	closeErr        error
+	lifecycleAccess sync.RWMutex
+	lifecycleState  appLifecycleState
 
 	nodes      map[int]*nodeRuntime
 	nodeOrder  []int
@@ -103,19 +120,21 @@ type nodeRuntime struct {
 	inboundTag string
 	multiNode  bool
 
-	access         sync.RWMutex
-	users          map[int]panelUser
-	retiringUsers  map[int]panelUser
-	retiringIdle   map[int]int
-	aliveIPs       map[int]map[string]struct{}
-	aliveIPRecords int
-	disconnected   map[int]map[string]struct{}
-	forbiddenIPs   map[int]map[string]struct{}
-	forbiddenPort  map[int][]portRange
-	blockedIPs     map[string]int64
-	detectLogs     map[detectLogKey]struct{}
-	lastTraffic    map[int]trafficPair
-	activeConns    map[int]int
+	access          sync.RWMutex
+	users           map[int]panelUser
+	admissionUsers  map[int]struct{}
+	admissionPaused bool
+	retiringUsers   map[int]panelUser
+	retiringIdle    map[int]int
+	aliveIPs        map[int]map[string]struct{}
+	aliveIPRecords  int
+	disconnected    map[int]map[string]struct{}
+	forbiddenIPs    map[int]map[string]struct{}
+	forbiddenPort   map[int][]portRange
+	blockedIPs      map[string]int64
+	detectLogs      map[detectLogKey]struct{}
+	lastTraffic     map[int]trafficPair
+	activeConns     map[int]int
 
 	inboundSignature    string
 	inboundSettings     vmessNodeSettings
@@ -191,6 +210,12 @@ type trafficReportStats struct {
 	NodeBandwidthDelta int64
 }
 
+type userSnapshot struct {
+	users     []panelUser
+	signature string
+	changed   bool
+}
+
 type aliveIPRecord struct {
 	UserID int
 	IP     string
@@ -225,8 +250,10 @@ func New(ctx context.Context, config *Config) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
+	appCtx, cancel := context.WithCancel(ctx)
 	app := &App{
-		ctx:              ctx,
+		ctx:              appCtx,
+		cancel:           cancel,
 		config:           config,
 		done:             make(chan struct{}),
 		nodes:            make(map[int]*nodeRuntime, len(nodeIDs)),
@@ -253,6 +280,7 @@ func New(ctx context.Context, config *Config) (*App, error) {
 		app.inboundManager = im
 		app.statsManager = sm
 	}); err != nil {
+		cancel()
 		return nil, err
 	}
 
@@ -281,21 +309,22 @@ func normalizeNodeIDs(raw []uint32) ([]uint32, error) {
 
 func newNodeRuntime(app *App, nodeID int, multiNode bool) *nodeRuntime {
 	return &nodeRuntime{
-		app:           app,
-		nodeID:        nodeID,
-		inboundTag:    inboundTag(nodeID),
-		multiNode:     multiNode,
-		users:         make(map[int]panelUser),
-		retiringUsers: make(map[int]panelUser),
-		retiringIdle:  make(map[int]int),
-		aliveIPs:      make(map[int]map[string]struct{}),
-		disconnected:  make(map[int]map[string]struct{}),
-		forbiddenIPs:  make(map[int]map[string]struct{}),
-		forbiddenPort: make(map[int][]portRange),
-		blockedIPs:    make(map[string]int64),
-		detectLogs:    make(map[detectLogKey]struct{}),
-		lastTraffic:   make(map[int]trafficPair),
-		activeConns:   make(map[int]int),
+		app:            app,
+		nodeID:         nodeID,
+		inboundTag:     inboundTag(nodeID),
+		multiNode:      multiNode,
+		users:          make(map[int]panelUser),
+		admissionUsers: make(map[int]struct{}),
+		retiringUsers:  make(map[int]panelUser),
+		retiringIdle:   make(map[int]int),
+		aliveIPs:       make(map[int]map[string]struct{}),
+		disconnected:   make(map[int]map[string]struct{}),
+		forbiddenIPs:   make(map[int]map[string]struct{}),
+		forbiddenPort:  make(map[int][]portRange),
+		blockedIPs:     make(map[string]int64),
+		detectLogs:     make(map[detectLogKey]struct{}),
+		lastTraffic:    make(map[int]trafficPair),
+		activeConns:    make(map[int]int),
 	}
 }
 
@@ -303,7 +332,21 @@ func (*App) Type() interface{} {
 	return (*App)(nil)
 }
 
-func (a *App) Start() error {
+func (a *App) Start() (startErr error) {
+	if err := a.beginStart(); err != nil {
+		return err
+	}
+	loopStarted := false
+	defer func() {
+		if loopStarted {
+			return
+		}
+		a.loopWG.Done()
+		if startErr != nil {
+			a.cleanupStartFailure()
+		}
+	}()
+
 	logInfo("SSPanel INFO: new config")
 	logInfo("SSPanel INFO: backend build",
 		" backend_version=", backendVersion,
@@ -327,7 +370,7 @@ func (a *App) Start() error {
 	db.SetMaxOpenConns(4)
 	db.SetMaxIdleConns(2)
 	db.SetConnMaxLifetime(5 * time.Minute)
-	if err := db.Ping(); err != nil {
+	if err := db.PingContext(a.ctx); err != nil {
 		_ = db.Close()
 		return err
 	}
@@ -340,26 +383,71 @@ func (a *App) Start() error {
 		return err
 	}
 
+	a.lifecycleAccess.Lock()
+	if a.lifecycleState != appLifecycleStarting {
+		a.lifecycleAccess.Unlock()
+		return newError("SSPanel ERROR: application closed while starting").AtError()
+	}
 	a.ticker = time.NewTicker(time.Duration(a.config.GetCheckRate()) * time.Second)
+	a.lifecycleState = appLifecycleRunning
+	a.lifecycleAccess.Unlock()
+	loopStarted = true
 	go a.loop()
 	return nil
 }
 
-func (a *App) Close() error {
-	if a.ticker != nil {
-		a.ticker.Stop()
+func (a *App) beginStart() error {
+	a.lifecycleAccess.Lock()
+	defer a.lifecycleAccess.Unlock()
+	if a.lifecycleState != appLifecycleNew {
+		return newError("SSPanel ERROR: application cannot be started in its current lifecycle state").AtError()
 	}
-	close(a.done)
-	sspanelruntime.ClearHook(a)
-	if a.inboundManager != nil {
-		for _, rt := range a.nodes {
-			_ = a.inboundManager.RemoveHandler(context.Background(), rt.inboundTag)
-		}
-	}
-	if a.db != nil {
-		return a.db.Close()
-	}
+	a.lifecycleState = appLifecycleStarting
+	// The initial database sync and the recurring loop share one in-flight slot.
+	// This prevents Close from observing a zero WaitGroup before Start launches
+	// the loop.
+	a.loopWG.Add(1)
 	return nil
+}
+
+func (a *App) cleanupStartFailure() {
+	if closeErr := a.Close(); closeErr != nil {
+		logWarning("SSPanel WARNING: failed to clean up after initial sync failure", closeErr)
+	}
+}
+
+func (a *App) Close() error {
+	a.closeOnce.Do(func() {
+		a.lifecycleAccess.Lock()
+		a.lifecycleState = appLifecycleClosing
+		ticker := a.ticker
+		a.lifecycleAccess.Unlock()
+		if ticker != nil {
+			ticker.Stop()
+		}
+		if a.cancel != nil {
+			a.cancel()
+		}
+		if a.done != nil {
+			close(a.done)
+		}
+		a.loopWG.Wait()
+		if a.inboundManager != nil {
+			for _, rt := range a.nodes {
+				_ = a.inboundManager.RemoveHandler(context.Background(), rt.inboundTag)
+			}
+		}
+		if a.db != nil {
+			a.closeErr = a.db.Close()
+		}
+		// Keep the hook installed in a fail-closed lifecycle state until all
+		// listeners and background work are stopped.
+		sspanelruntime.ClearHook(a)
+		a.lifecycleAccess.Lock()
+		a.lifecycleState = appLifecycleClosed
+		a.lifecycleAccess.Unlock()
+	})
+	return a.closeErr
 }
 
 func (a *App) RecordAliveIP(email string, ip string) {
@@ -379,14 +467,86 @@ func (a *App) RecordConnectionOpen(email string) {
 }
 
 func (a *App) TryRecordConnectionOpen(email string) string {
+	a.lifecycleAccess.RLock()
+	defer a.lifecycleAccess.RUnlock()
+	if a.lifecycleState == appLifecycleClosing || a.lifecycleState == appLifecycleClosed {
+		return "service_closing"
+	}
 	rt, userID, ok := a.nodeByUserEmail(email)
 	if !ok {
 		return ""
 	}
-	if rt.tryAddActiveConnection(userID, a.maxUserConns) {
-		return ""
+	return rt.tryAddAuthorizedConnection(userID, a.maxUserConns)
+}
+
+// TryAdmitConnection validates an SSPanel connection against one consistent
+// user and policy snapshot, then accounts for it before releasing the locks.
+// The lock order is lifecycle -> shared policy -> node runtime.
+func (a *App) TryAdmitConnection(email string, sourceIP string, address string, port uint16) (string, func()) {
+	a.lifecycleAccess.RLock()
+	defer a.lifecycleAccess.RUnlock()
+	if a.lifecycleState == appLifecycleClosing || a.lifecycleState == appLifecycleClosed {
+		return "service_closing", nil
 	}
-	return "connection_limit"
+	if a.lifecycleState != appLifecycleRunning {
+		return "service_starting", nil
+	}
+	rt, userID, ok := a.nodeByUserEmail(email)
+	if !ok {
+		return "user_inactive", nil
+	}
+
+	normalizedSource := normalizeRuleToken(sourceIP)
+	normalizedAddress := normalizeRuleToken(address)
+	target := normalizedAddress + ":" + strconv.Itoa(int(port))
+
+	a.policyAccess.RLock()
+	defer a.policyAccess.RUnlock()
+	rt.access.Lock()
+	defer rt.access.Unlock()
+
+	if _, ok := rt.admissionUsers[userID]; !ok {
+		rt.connectionRejected++
+		return "user_inactive", nil
+	}
+	if normalizedSource != "" {
+		if _, found := rt.blockedIPs[normalizedSource]; found {
+			return "blockedip", nil
+		}
+		if blocked := rt.disconnected[userID]; blocked != nil {
+			if _, found := blocked[normalizedSource]; found {
+				return "disconnect_ip", nil
+			}
+		}
+	}
+	if blocked := rt.forbiddenIPs[userID]; len(blocked) > 0 {
+		if _, found := blocked[normalizedAddress]; found {
+			return "forbidden_ip", nil
+		}
+	}
+	for _, item := range rt.forbiddenPort[userID] {
+		if item.From <= port && port <= item.To {
+			return "forbidden_port", nil
+		}
+	}
+	if matchedRuleID := a.matchDetectRuleLocked(normalizedAddress, target); matchedRuleID != 0 {
+		rt.queueDetectLogLocked(userID, matchedRuleID)
+		return "blockedrule", nil
+	}
+	if a.maxUserConns > 0 && rt.activeConns[userID] >= a.maxUserConns {
+		rt.connectionRejected++
+		return "connection_limit", nil
+	}
+	if rt.activeConns == nil {
+		rt.activeConns = make(map[int]int)
+	}
+	rt.activeConns[userID]++
+	var releaseOnce sync.Once
+	return "", func() {
+		releaseOnce.Do(func() {
+			rt.removeActiveConnection(userID)
+		})
+	}
 }
 
 func (a *App) RecordConnectionClose(email string) {
@@ -413,6 +573,24 @@ func (rt *nodeRuntime) tryAddActiveConnection(userID int, limit int) bool {
 	}
 	rt.activeConns[userID]++
 	return true
+}
+
+func (rt *nodeRuntime) tryAddAuthorizedConnection(userID int, limit int) string {
+	rt.access.Lock()
+	defer rt.access.Unlock()
+	if _, ok := rt.admissionUsers[userID]; !ok {
+		rt.connectionRejected++
+		return "user_inactive"
+	}
+	if limit > 0 && rt.activeConns[userID] >= limit {
+		rt.connectionRejected++
+		return "connection_limit"
+	}
+	if rt.activeConns == nil {
+		rt.activeConns = make(map[int]int)
+	}
+	rt.activeConns[userID]++
+	return ""
 }
 
 func (rt *nodeRuntime) removeActiveConnection(userID int) {
@@ -519,6 +697,10 @@ func (rt *nodeRuntime) rejectDestination(userID int, address string, port uint16
 func (a *App) matchDetectRule(address string, target string) int {
 	a.policyAccess.RLock()
 	defer a.policyAccess.RUnlock()
+	return a.matchDetectRuleLocked(address, target)
+}
+
+func (a *App) matchDetectRuleLocked(address string, target string) int {
 	for _, rule := range a.detectRules {
 		if rule.Pattern == nil {
 			continue
@@ -600,6 +782,7 @@ func (a *App) releasePort(nodeID int) {
 }
 
 func (a *App) loop() {
+	defer a.loopWG.Done()
 	for {
 		select {
 		case <-a.ticker.C:
@@ -750,14 +933,14 @@ func (rt *nodeRuntime) syncOnce() error {
 		logWarning("SSPanel WARNING: inbound port conflict; node disabled, node_id="+strconv.Itoa(rt.nodeID), err)
 		return nil
 	}
-	users, usersReloaded, err := rt.loadUsersCached(node)
+	snapshot, err := rt.loadUsersCached(node)
 	if err != nil {
 		return err
 	}
 	if err := rt.syncBlockIPs(now); err != nil {
 		logWarning("SSPanel WARNING: failed to sync block ips, node_id="+strconv.Itoa(rt.nodeID), err)
 	}
-	inboundUpdated, err := rt.ensureInbound(settings, users, usersReloaded)
+	inboundUpdated, err := rt.applyUserSnapshot(settings, snapshot)
 	if err != nil {
 		a.releasePort(rt.nodeID)
 		if rt.inboundSignature != "" && rt.inboundSettings.Port > 0 {
@@ -765,10 +948,7 @@ func (rt *nodeRuntime) syncOnce() error {
 		}
 		return err
 	}
-	if usersReloaded {
-		rt.storeUsers(users)
-		rt.compactCachedUsers()
-	}
+	users := snapshot.users
 	trafficUsers := rt.trafficUsers(users)
 
 	onlineUsers := rt.aliveUserCount()
@@ -827,7 +1007,7 @@ func (rt *nodeRuntime) syncOnce() error {
 		logWarning("SSPanel WARNING: failed to upload detect logs, node_id="+strconv.Itoa(rt.nodeID), err)
 	}
 
-	logInfo("SSPanel INFO: sync completed, node_id=", rt.nodeID, " allowed_users=", len(users), " users_reloaded=", usersReloaded, " online_users=", onlineUsers, " inbound_updated=", inboundUpdated, " traffic_reported=", trafficReported, " traffic_users=", trafficStats.Users, " raw_upload=", trafficStats.RawU, " raw_download=", trafficStats.RawD, " node_bandwidth_delta=", trafficStats.NodeBandwidthDelta, " stats_counters_unregistered=", statsCountersUnregistered, " alive_reported=", aliveReported, " alive_records=", aliveRecords, " node_reported=", nodeReported, " online_reported=", onlineReported)
+	logInfo("SSPanel INFO: sync completed, node_id=", rt.nodeID, " allowed_users=", len(users), " users_reloaded=", snapshot.changed, " online_users=", onlineUsers, " inbound_updated=", inboundUpdated, " traffic_reported=", trafficReported, " traffic_users=", trafficStats.Users, " raw_upload=", trafficStats.RawU, " raw_download=", trafficStats.RawD, " node_bandwidth_delta=", trafficStats.NodeBandwidthDelta, " stats_counters_unregistered=", statsCountersUnregistered, " alive_reported=", aliveReported, " alive_records=", aliveRecords, " node_reported=", nodeReported, " online_reported=", onlineReported)
 	return nil
 }
 
@@ -901,21 +1081,67 @@ func (a *App) loadUsers(node panelNode) ([]panelUser, error) {
 	return users, nil
 }
 
-func (rt *nodeRuntime) loadUsersCached(node panelNode) ([]panelUser, bool, error) {
+func (rt *nodeRuntime) loadUsersCached(node panelNode) (userSnapshot, error) {
 	signature, err := rt.app.loadUserListSignature(node)
 	if err != nil {
-		return nil, false, err
+		return userSnapshot{}, err
 	}
 	if rt.cachedUsers != nil && signature == rt.userListSignature {
-		return rt.cachedUsers, false, nil
+		return userSnapshot{users: rt.cachedUsers, signature: signature}, nil
 	}
 	users, err := rt.app.loadUsers(node)
 	if err != nil {
-		return nil, false, err
+		return userSnapshot{}, err
 	}
-	rt.cachedUsers = users
-	rt.userListSignature = signature
-	return users, true, nil
+	return userSnapshot{users: users, signature: signature, changed: true}, nil
+}
+
+func (rt *nodeRuntime) publishUserSnapshot(snapshot userSnapshot) {
+	if !snapshot.changed {
+		rt.resumeAdmission()
+		return
+	}
+	rt.storeUsers(snapshot.users)
+	rt.cachedUsers = snapshot.users
+	rt.userListSignature = snapshot.signature
+	rt.compactCachedUsers()
+}
+
+func (rt *nodeRuntime) applyUserSnapshot(settings vmessNodeSettings, snapshot userSnapshot) (bool, error) {
+	if snapshot.changed {
+		// Deny new physical and logical sessions while the validator and policy
+		// snapshot are being changed. On failure this remains fail-closed; the
+		// next sync retries the still-pending database snapshot.
+		rt.suspendAdmission()
+	}
+	updated, err := rt.ensureInbound(settings, snapshot.users, snapshot.changed)
+	if err != nil {
+		return false, err
+	}
+	rt.publishUserSnapshot(snapshot)
+	return updated, nil
+}
+
+func (rt *nodeRuntime) suspendAdmission() {
+	rt.access.Lock()
+	rt.admissionUsers = make(map[int]struct{})
+	rt.admissionPaused = true
+	rt.access.Unlock()
+}
+
+func (rt *nodeRuntime) resumeAdmission() {
+	rt.access.Lock()
+	if !rt.admissionPaused {
+		rt.access.Unlock()
+		return
+	}
+	admissionUsers := make(map[int]struct{}, len(rt.users))
+	for userID := range rt.users {
+		admissionUsers[userID] = struct{}{}
+	}
+	rt.admissionUsers = admissionUsers
+	rt.admissionPaused = false
+	rt.access.Unlock()
 }
 
 func (a *App) loadUserListSignature(node panelNode) (string, error) {
@@ -1047,7 +1273,8 @@ func (rt *nodeRuntime) newInboundHandler(settings vmessNodeSettings, users []pan
 			},
 		}),
 	}
-	return proxymanInbound.NewHandler(rt.app.ctx, inboundConfig)
+	handlerContext := sspanelruntime.ContextWithHook(rt.app.ctx, rt.app)
+	return proxymanInbound.NewHandler(handlerContext, inboundConfig)
 }
 
 func (rt *nodeRuntime) updateInboundUsers(settings vmessNodeSettings, users []panelUser) (int, int, int, error) {
@@ -1186,6 +1413,8 @@ func (rt *nodeRuntime) disableInbound(reason string) error {
 	rt.userListSignature = ""
 	rt.access.Lock()
 	rt.users = make(map[int]panelUser)
+	rt.admissionUsers = make(map[int]struct{})
+	rt.admissionPaused = false
 	rt.retiringUsers = make(map[int]panelUser)
 	rt.retiringIdle = make(map[int]int)
 	rt.disconnected = make(map[int]map[string]struct{})
@@ -1825,11 +2054,13 @@ func (a *App) uploadNodeHeartbeat(nodeID int, now time.Time) error {
 
 func (rt *nodeRuntime) storeUsers(users []panelUser) {
 	userMap := make(map[int]panelUser, len(users))
+	admissionUsers := make(map[int]struct{}, len(users))
 	disconnected := make(map[int]map[string]struct{})
 	forbiddenIPs := make(map[int]map[string]struct{})
 	forbiddenPorts := make(map[int][]portRange)
 	for _, user := range users {
 		userMap[user.ID] = compactTrafficUser(user)
+		admissionUsers[user.ID] = struct{}{}
 		blocked := parseIPList(user.DisconnectIP)
 		if len(blocked) > 0 {
 			disconnected[user.ID] = blocked
@@ -1846,7 +2077,9 @@ func (rt *nodeRuntime) storeUsers(users []panelUser) {
 	rt.access.Lock()
 	for userID, user := range rt.users {
 		if _, ok := userMap[userID]; !ok {
-			if _, hasTraffic := rt.lastTraffic[userID]; hasTraffic {
+			_, hasTrafficCursor := rt.lastTraffic[userID]
+			hasActiveConnection := rt.activeConns[userID] > 0
+			if hasTrafficCursor || hasActiveConnection || rt.hasTrafficCounter(user) {
 				rt.retiringUsers[userID] = user
 				if _, ok := rt.retiringIdle[userID]; !ok {
 					rt.retiringIdle[userID] = 0
@@ -1877,10 +2110,24 @@ func (rt *nodeRuntime) storeUsers(users []panelUser) {
 		forbiddenPorts = nil
 	}
 	rt.users = userMap
+	rt.admissionUsers = admissionUsers
+	rt.admissionPaused = false
 	rt.disconnected = disconnected
 	rt.forbiddenIPs = forbiddenIPs
 	rt.forbiddenPort = forbiddenPorts
 	rt.access.Unlock()
+}
+
+func (rt *nodeRuntime) hasTrafficCounter(user panelUser) bool {
+	if rt.app == nil || rt.app.statsManager == nil {
+		return false
+	}
+	for _, name := range []string{user.UplinkCounterName, user.DownlinkCounterName} {
+		if name != "" && rt.app.statsManager.GetCounter(name) != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func compactTrafficUser(user panelUser) panelUser {

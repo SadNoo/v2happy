@@ -1,3 +1,4 @@
+//go:build !confonly
 // +build !confonly
 
 package inbound
@@ -216,6 +217,15 @@ func isInsecureEncryption(s protocol.SecurityType) bool {
 	return s == protocol.SecurityType_NONE || s == protocol.SecurityType_LEGACY || s == protocol.SecurityType_UNKNOWN
 }
 
+func isTCPOnlyRequestCommand(command protocol.RequestCommand) bool {
+	switch command {
+	case protocol.RequestCommandTCP, protocol.RequestCommandMux:
+		return true
+	default:
+		return false
+	}
+}
+
 // Process implements proxy.Inbound.Process().
 func (h *Handler) Process(ctx context.Context, network net.Network, connection internet.Connection, dispatcher routing.Dispatcher) error {
 	sessionPolicy := h.policyManager.ForLevel(0)
@@ -239,6 +249,21 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection i
 		return err
 	}
 
+	if !isTCPOnlyRequestCommand(request.Command) {
+		email := ""
+		if request.User != nil {
+			email = request.User.Email
+		}
+		log.Record(&log.AccessMessage{
+			From:   connection.RemoteAddr(),
+			To:     "",
+			Status: log.AccessRejected,
+			Reason: "Unsupported command in TCP-only VMess inbound",
+			Email:  email,
+		})
+		return newError("unsupported VMess request command in TCP-only build: ", request.Command).AtInfo()
+	}
+
 	if h.secure && isInsecureEncryption(request.Security) {
 		log.Record(&log.AccessMessage{
 			From:   connection.RemoteAddr(),
@@ -250,30 +275,8 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection i
 		return newError("client is using insecure encryption: ", request.Security)
 	}
 
-	if rejectReason := sspanelruntime.RejectSourceReason(request.User.Email, connection.RemoteAddr().String()); rejectReason != "" {
-		log.Record(&log.AccessMessage{
-			From:   connection.RemoteAddr(),
-			To:     "",
-			Status: log.AccessRejected,
-			Reason: "Rejected by SSPanel " + rejectReason,
-			Email:  request.User.Email,
-		})
-		return newError("client rejected by SSPanel ", rejectReason, ": ", request.User.Email).AtInfo()
-	}
-	sspanelruntime.RecordAliveIP(request.User.Email, connection.RemoteAddr().String())
-
-	if rejectReason := sspanelruntime.RejectDestinationReason(request.User.Email, request.Destination().Address.String(), request.Destination().Port.Value()); rejectReason != "" {
-		log.Record(&log.AccessMessage{
-			From:   connection.RemoteAddr(),
-			To:     request.Destination(),
-			Status: log.AccessRejected,
-			Reason: "Rejected by SSPanel " + rejectReason,
-			Email:  request.User.Email,
-		})
-		return newError("destination rejected by SSPanel ", rejectReason, ": ", request.User.Email, " -> ", request.Destination()).AtInfo()
-	}
-
-	if rejectReason := sspanelruntime.TryRecordConnectionOpen(request.User.Email); rejectReason != "" {
+	rejectReason, releaseConnection := sspanelruntime.TryAdmitConnectionFromContext(ctx, request.User.Email, connection.RemoteAddr().String(), request.Destination().Address.String(), request.Destination().Port.Value())
+	if rejectReason != "" {
 		log.Record(&log.AccessMessage{
 			From:   connection.RemoteAddr(),
 			To:     request.Destination(),
@@ -283,7 +286,10 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection i
 		})
 		return newError("client rejected by SSPanel ", rejectReason, ": ", request.User.Email).AtInfo()
 	}
-	defer sspanelruntime.RecordConnectionClose(request.User.Email)
+	if releaseConnection != nil {
+		defer releaseConnection()
+	}
+	sspanelruntime.RecordAliveIPFromContext(ctx, request.User.Email, connection.RemoteAddr().String())
 
 	if request.Command != protocol.RequestCommandMux {
 		ctx = log.ContextWithAccessMessage(ctx, &log.AccessMessage{

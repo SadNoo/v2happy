@@ -1,3 +1,4 @@
+//go:build !confonly
 // +build !confonly
 
 package vmess
@@ -39,7 +40,7 @@ type TimedUserValidator struct {
 	task     *task.Periodic
 
 	behaviorSeed  uint64
-	behaviorFused bool
+	behaviorFused uint32
 
 	aeadDecoderHolder *aead.AuthIDDecoderHolder
 }
@@ -140,7 +141,7 @@ func (v *TimedUserValidator) Add(u *protocol.MemoryUser) error {
 	v.generateNewHashes(protocol.Timestamp(nowSec), uu)
 
 	account := uu.user.Account.(*MemoryAccount)
-	if !v.behaviorFused {
+	if atomic.LoadUint32(&v.behaviorFused) == 0 {
 		hashkdf := hmac.New(sha256.New, []byte("VMESSBSKDF"))
 		hashkdf.Write(account.ID.Bytes())
 		v.behaviorSeed = crc64.Update(v.behaviorSeed, crc64.MakeTable(crc64.ECMA), hashkdf.Sum(nil))
@@ -156,8 +157,7 @@ func (v *TimedUserValidator) Add(u *protocol.MemoryUser) error {
 func (v *TimedUserValidator) Get(userHash []byte) (*protocol.MemoryUser, protocol.Timestamp, bool, error) {
 	defer v.RUnlock()
 	v.RLock()
-
-	v.behaviorFused = true
+	atomic.StoreUint32(&v.behaviorFused, 1)
 
 	var fixedSizeHash [16]byte
 	copy(fixedSizeHash[:], userHash)
@@ -227,7 +227,7 @@ func (v *TimedUserValidator) Close() error {
 func (v *TimedUserValidator) GetBehaviorSeed() uint64 {
 	v.Lock()
 	defer v.Unlock()
-	v.behaviorFused = true
+	atomic.StoreUint32(&v.behaviorFused, 1)
 	if v.behaviorSeed == 0 {
 		v.behaviorSeed = dice.RollUint64()
 	}
