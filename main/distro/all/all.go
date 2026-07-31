@@ -21,7 +21,8 @@ import (
 	_ "v2ray.com/core/proxy/freedom"
 	_ "v2ray.com/core/proxy/vmess/inbound"
 
-	// TCP only. The SSPanel node parser rejects non-TCP VMess in this build.
+	// TCP is the only registered listener transport. VMess UDP targets are
+	// carried inside the TCP connection; no native UDP listener is registered.
 	_ "v2ray.com/core/transport/internet/tcp"
 
 	// JSON config support. Choose only one from the two below.

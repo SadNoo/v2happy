@@ -217,9 +217,9 @@ func isInsecureEncryption(s protocol.SecurityType) bool {
 	return s == protocol.SecurityType_NONE || s == protocol.SecurityType_LEGACY || s == protocol.SecurityType_UNKNOWN
 }
 
-func isTCPOnlyRequestCommand(command protocol.RequestCommand) bool {
+func isSupportedRequestCommand(command protocol.RequestCommand) bool {
 	switch command {
-	case protocol.RequestCommandTCP, protocol.RequestCommandMux:
+	case protocol.RequestCommandTCP, protocol.RequestCommandUDP, protocol.RequestCommandMux:
 		return true
 	default:
 		return false
@@ -249,7 +249,7 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection i
 		return err
 	}
 
-	if !isTCPOnlyRequestCommand(request.Command) {
+	if !isSupportedRequestCommand(request.Command) {
 		email := ""
 		if request.User != nil {
 			email = request.User.Email
@@ -258,10 +258,10 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection i
 			From:   connection.RemoteAddr(),
 			To:     "",
 			Status: log.AccessRejected,
-			Reason: "Unsupported command in TCP-only VMess inbound",
+			Reason: "Unsupported VMess request command",
 			Email:  email,
 		})
-		return newError("unsupported VMess request command in TCP-only build: ", request.Command).AtInfo()
+		return newError("unsupported VMess request command: ", request.Command).AtInfo()
 	}
 
 	if h.secure && isInsecureEncryption(request.Security) {

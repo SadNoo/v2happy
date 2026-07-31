@@ -6,11 +6,13 @@
 
 目标分支：`v2lite/8.3`
 
+目标镜像：`sadno/v2lite:8.3`（`linux/amd64`，`debian:11-slim` 运行层）
+
 ## 范围
 
-8.3 继续保持精简运行方向：SSPanel 直连 MySQL、VMess 入站、TCP 监听/承载和 freedom 直连出站。`main/distro/all` 只显式登记 TCP 监听传输，不登记 KCP、QUIC、WebSocket、HTTP、SOCKS、VLESS、Trojan 或 Shadowsocks。V2Ray core 仍会传递加载内部 UDP dialer，但 8.3 在 VMess 命令入口和 Mux 逻辑会话入口都拒绝非 TCP 目标，因此客户端不能通过本入站转发 UDP。
+8.3 继续保持精简运行方向：SSPanel 直连 MySQL、VMess 入站、TCP 监听/承载和 freedom 直连出站。`main/distro/all` 只显式登记 TCP 监听传输，不登记 KCP、QUIC、WebSocket、HTTP、SOCKS、VLESS、Trojan 或 Shadowsocks。VMess 直接 UDP 命令与 Mux UDP 逻辑会话继续受支持，但它们都封装在 TCP 物理连接中传输（UDP-over-TCP），不会创建原生 UDP listener。
 
-本轮没有创建或修改 Docker/Dockerfile，也没有发布镜像。Docker 构建和部署验证需在分支确认后单独进行。
+专用 `docker/v2lite/Dockerfile` 的默认版本更新为 8.3，最终运行层继续使用 `debian:11-slim`，并在镜像构建阶段使用 Go 1.15.15 执行本轮相关测试和禁止依赖检查。镜像只在源码分支推送并核对远端提交后构建与发布；Git 中不提交镜像产物或 Docker 凭据。
 
 ## 回滚基线
 
@@ -29,7 +31,8 @@
 ## VMess 与 Mux 运行时
 
 - Mux session ID 在执行策略检查和 outbound dispatch 前原子预留。重复 ID 不再触发额外 DNS/拨号，失败路径会释放预留。
-- VMess 物理连接只接受 TCP 与 Mux 命令，明确拒绝 UDP 和未知命令；Mux `NEW` 会在 outbound dispatch 前拒绝 UDP 或未知网络目标。
+- VMess 入站接受 TCP、UDP 和 Mux 合法命令；其中 UDP 数据封装在 TCP 物理连接中传输。未知 VMess 命令仍会在 outbound dispatch 前拒绝。
+- Mux `NEW` 接受 TCP 和 UDP 目标；UDP 逻辑会话使用 packet framing 保留数据报边界，并承载在 Mux 的 TCP 物理连接中。未知网络目标仍会在 outbound dispatch 前拒绝。
 - Mux worker 退出时统一中断物理输入、强制结束逻辑 session 并关闭输出，减少连接和 goroutine 延迟释放。
 - 单个 `Session.Close` 与 `SessionManager.Close` 都执行幂等的 `Interrupt` 和 `Close`，可唤醒只响应中断的阻塞 reader。
 - VMess 物理连接会绑定接受它的 SSPanel hook；后续 Mux 逻辑会话和连接释放始终使用同一个 App，不会因全局 hook 轮换而错误放行或记账。
@@ -76,16 +79,15 @@ go vet ./app/sspanel ./common/sspanelruntime ./common/mux ./proxy/vmess ./proxy/
 
 以上定向验证均已通过。测试使用占位数据库信息，不包含生产凭据。
 
-本轮本机验证使用 `go1.26.5 darwin/arm64`。项目模块仍声明 `go 1.15`，新增生产代码没有使用 Go 1.15 之后才提供的语言特性或标准库 API；由于 Docker 阶段按要求延后，本轮尚未使用真实 Go 1.15 工具链重新编译，不能把上述结果当作 Go 1.15 构建证明。
+源码提交前的本机验证使用 `go1.26.5 darwin/arm64`。项目模块仍声明 `go 1.15`，新增生产代码没有使用 Go 1.15 之后才提供的语言特性或标准库 API。真实 Go 1.15.15、Linux/amd64 和 Debian 11 运行层的验证作为源码分支推送后的 Docker 交付门禁执行，不计入上述本机源码验证。
 
 另外已使用占位环境变量生成一份完整 JSON，并通过 `v2lite -test -config <generated-config>` 验证生成器输出可以被严格配置加载器接受。
 
-依赖检查确认 `./main` 不包含 KCP、QUIC、WebSocket 或其他代理协议包。`transport/internet/udp` 仍被 V2Ray core 传递导入并注册内部 dialer，但没有 UDP listener，也没有在 `main/distro/all` 中显式登记为监听传输；VMess 直接 UDP 命令和 Mux 非 TCP 目标均在 dispatch 前拒绝。
+依赖检查确认 `./main` 不包含 KCP、QUIC、WebSocket 或其他代理协议包。`transport/internet/udp` 仍被 V2Ray core 传递导入并注册内部 UDP dialer，用于 VMess UDP 目标的出站访问；它不是入站 listener，也没有在 `main/distro/all` 中显式登记为监听传输。VMess 直接 UDP 命令和 Mux UDP 目标均通过 TCP 入站物理连接承载，未知命令或未知网络仍在 dispatch 前拒绝。freedom 访问最终 UDP 目标时仍会创建正常的出站 UDP socket/临时端口，这是隧道出口，不是 VMess 入站监听。
 
 ## 本轮明确未处理
 
-- Docker 镜像或 Dockerfile 变更。
-- Docker 构建、发布和部署验证。
+- `linux/amd64` 以外架构的镜像发布。
 - 真实 SSPanel/MySQL 环境的端到端验证。
 - 需要数据库 schema 的流量写回幂等账本。
 - MySQL TLS 策略和证书轮换。

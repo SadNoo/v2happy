@@ -114,8 +114,10 @@ func (w *ServerWorker) handleStatusKeepAlive(meta *FrameMetadata, reader *buf.Bu
 
 func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata, reader *buf.BufferedReader) error {
 	newError("received request for ", meta.Target).WriteToLog(session.ExportIDToError(ctx))
-	if meta.Target.Network != net.Network_TCP {
-		newError("rejected non-TCP mux target in TCP-only build: ", meta.Target).AtInfo().WriteToLog(session.ExportIDToError(ctx))
+	switch meta.Target.Network {
+	case net.Network_TCP, net.Network_UDP:
+	default:
+		newError("rejected unsupported mux target network: ", meta.Target).AtInfo().WriteToLog(session.ExportIDToError(ctx))
 		return w.rejectNewSession(meta, reader)
 	}
 	if !w.sessionManager.reserve(meta.SessionID) {
@@ -183,6 +185,9 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
 		parent:       w.sessionManager,
 		ID:           meta.SessionID,
 		transferType: protocol.TransferTypeStream,
+	}
+	if meta.Target.Network == net.Network_UDP {
+		s.transferType = protocol.TransferTypePacket
 	}
 	if !w.sessionManager.activate(s) {
 		releaseConnection()

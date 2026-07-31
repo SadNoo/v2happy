@@ -1,14 +1,15 @@
 FROM golang:1.15.15-buster AS builder
 
-ARG V2HAPPY_VERSION=8.2
+ARG V2HAPPY_VERSION=8.3
 ARG V2HAPPY_COMMIT=unknown
 
 WORKDIR /src
 COPY . .
 
 RUN find . -name '._*' -delete
-RUN go test ./main/configgen ./main/jsonlite ./main/distro/all ./app/sspanel ./common/mux ./common/sspanelruntime ./proxy/vmess/inbound ./app/stats \
-    && if go list -deps ./main | grep -Eq 'infra/conf|proxy/(http|socks|trojan|vless|shadowsocks)|transport/internet/(kcp|quic|websocket)'; then exit 1; fi \
+RUN go test -count=1 ./app/sspanel ./common/sspanelruntime ./common/mux ./proxy/vmess ./proxy/vmess/aead ./proxy/vmess/inbound \
+        ./main/jsonlite ./main/configgen ./main/distro/all ./main ./app/stats \
+    && if go list -deps ./main | grep -Eq 'infra/conf|proxy/(http|socks|trojan|vless|shadowsocks)|transport/internet/(http|kcp|quic|websocket)'; then exit 1; fi \
     && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/v2happy-config ./main/configgen \
     && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
         -ldflags="-s -w -X v2ray.com/core/app/sspanel.backendVersion=${V2HAPPY_VERSION} -X v2ray.com/core/app/sspanel.backendCommit=${V2HAPPY_COMMIT}" \

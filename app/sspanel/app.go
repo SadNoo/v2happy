@@ -2257,7 +2257,7 @@ func parseVMessNodeServer(server string) (vmessNodeSettings, error) {
 		}
 	}
 	if settings.Network != "tcp" {
-		return settings, newError("SSPanel ERROR: only VMess TCP inbound is implemented in this build, got network=", settings.Network).AtError()
+		return settings, newError("SSPanel ERROR: only the VMess TCP carrier/listener is implemented in this build, got network=", settings.Network).AtError()
 	}
 	return settings, nil
 }

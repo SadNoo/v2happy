@@ -193,57 +193,86 @@ func TestServerWorkerReleasesReservationAfterDispatchFailure(t *testing.T) {
 	}
 }
 
-func TestServerWorkerRejectsNonTCPTargetBeforeDispatch(t *testing.T) {
-	tests := []struct {
-		name   string
-		target net.Destination
-	}{
-		{
-			name:   "udp",
-			target: net.UDPDestination(net.DomainAddress("example.com"), 53),
-		},
-		{
-			name: "unknown",
-			target: net.Destination{
-				Network: net.Network_Unknown,
-				Address: net.DomainAddress("example.com"),
-				Port:    443,
-			},
+func TestServerWorkerAllowsUDPTargetOverTCP(t *testing.T) {
+	var dispatches uint32
+	var dispatchedNetwork net.Network
+	outboundInput := newInterruptOnlyReader()
+	worker := &ServerWorker{
+		dispatcher: &testDispatcher{dispatch: func(_ context.Context, dest net.Destination) (*transport.Link, error) {
+			atomic.AddUint32(&dispatches, 1)
+			dispatchedNetwork = dest.Network
+			return &transport.Link{Reader: outboundInput, Writer: buf.Discard}, nil
+		}},
+		// The Mux physical link is a stream; UDP packet boundaries are preserved
+		// by TransferTypePacket frames inside this TCP-carried link.
+		link:           &transport.Link{Writer: buf.Discard},
+		sessionManager: NewSessionManager(),
+	}
+	t.Cleanup(func() {
+		if err := worker.sessionManager.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	meta := &FrameMetadata{
+		SessionID:     10,
+		SessionStatus: SessionStatusNew,
+		Target:        net.UDPDestination(net.DomainAddress("example.com"), 53),
+	}
+
+	if err := worker.handleStatusNew(context.Background(), meta, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := atomic.LoadUint32(&dispatches); got != 1 {
+		t.Fatalf("UDP-over-TCP target caused %d dispatches; want 1", got)
+	}
+	if dispatchedNetwork != net.Network_UDP {
+		t.Fatalf("dispatched network = %s; want udp", dispatchedNetwork)
+	}
+	if got := worker.ActiveConnections(); got != 1 {
+		t.Fatalf("active UDP-over-TCP sessions = %d; want 1", got)
+	}
+	s, found := worker.sessionManager.Get(meta.SessionID)
+	if !found {
+		t.Fatal("UDP-over-TCP session was not activated")
+	}
+	if s.transferType != protocol.TransferTypePacket {
+		t.Fatalf("UDP-over-TCP transfer type = %d; want packet", s.transferType)
+	}
+}
+
+func TestServerWorkerRejectsUnknownTargetBeforeDispatch(t *testing.T) {
+	var dispatches uint32
+	worker := &ServerWorker{
+		dispatcher: &testDispatcher{dispatch: func(context.Context, net.Destination) (*transport.Link, error) {
+			atomic.AddUint32(&dispatches, 1)
+			return &transport.Link{Reader: newInterruptOnlyReader(), Writer: buf.Discard}, nil
+		}},
+		link:           &transport.Link{Writer: buf.Discard},
+		sessionManager: NewSessionManager(),
+	}
+	meta := &FrameMetadata{
+		SessionID:     11,
+		SessionStatus: SessionStatusNew,
+		Target: net.Destination{
+			Network: net.Network_Unknown,
+			Address: net.DomainAddress("example.com"),
+			Port:    443,
 		},
 	}
 
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			var dispatches uint32
-			worker := &ServerWorker{
-				dispatcher: &testDispatcher{dispatch: func(context.Context, net.Destination) (*transport.Link, error) {
-					atomic.AddUint32(&dispatches, 1)
-					return &transport.Link{Reader: newInterruptOnlyReader(), Writer: buf.Discard}, nil
-				}},
-				link:           &transport.Link{Writer: buf.Discard},
-				sessionManager: NewSessionManager(),
-			}
-			meta := &FrameMetadata{
-				SessionID:     10,
-				SessionStatus: SessionStatusNew,
-				Target:        test.target,
-			}
-
-			if err := worker.handleStatusNew(context.Background(), meta, nil); err != nil {
-				t.Fatal(err)
-			}
-			if got := atomic.LoadUint32(&dispatches); got != 0 {
-				t.Fatalf("non-TCP target caused %d dispatches; want 0", got)
-			}
-			if got := worker.ActiveConnections(); got != 0 {
-				t.Fatalf("non-TCP target created %d sessions; want 0", got)
-			}
-			if !worker.sessionManager.reserve(meta.SessionID) {
-				t.Fatal("non-TCP rejection left a session ID reservation behind")
-			}
-			worker.sessionManager.releaseReservation(meta.SessionID)
-		})
+	if err := worker.handleStatusNew(context.Background(), meta, nil); err != nil {
+		t.Fatal(err)
 	}
+	if got := atomic.LoadUint32(&dispatches); got != 0 {
+		t.Fatalf("unknown target caused %d dispatches; want 0", got)
+	}
+	if got := worker.ActiveConnections(); got != 0 {
+		t.Fatalf("unknown target created %d sessions; want 0", got)
+	}
+	if !worker.sessionManager.reserve(meta.SessionID) {
+		t.Fatal("unknown target rejection left a session ID reservation behind")
+	}
+	worker.sessionManager.releaseReservation(meta.SessionID)
 }
 
 func TestServerWorkerRechecksSourceForNewMuxSession(t *testing.T) {

@@ -304,6 +304,20 @@ func TestIntegerFromEnv(t *testing.T) {
 	}
 }
 
+func TestParseVMessNodeServerRequiresTCPCarrier(t *testing.T) {
+	settings, err := parseVMessNodeServer("example.com;443;0;tcp;;")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if settings.Network != "tcp" {
+		t.Fatalf("carrier network = %q; want tcp", settings.Network)
+	}
+
+	if _, err := parseVMessNodeServer("example.com;443;0;udp;;"); err == nil {
+		t.Fatal("native UDP carrier was unexpectedly accepted")
+	}
+}
+
 func TestUserSnapshotRetriesPublishAfterInboundFailure(t *testing.T) {
 	app := &App{ctx: context.Background()}
 	rt := newNodeRuntime(app, 1, false)
