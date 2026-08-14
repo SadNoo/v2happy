@@ -173,6 +173,143 @@ func TestUserConnectionLimitIsAtomic(t *testing.T) {
 	}
 }
 
+func TestGlobalConnectionLimitIsAtomicAcrossNodes(t *testing.T) {
+	const limit = 64
+	const attempts = 256
+	app := &App{
+		nodes:          make(map[int]*nodeRuntime),
+		nodeOrder:      []int{1, 2},
+		lifecycleState: appLifecycleRunning,
+		maxUserConns:   attempts,
+		maxTotalConns:  limit,
+	}
+	for _, nodeID := range app.nodeOrder {
+		rt := newNodeRuntime(app, nodeID, true)
+		app.nodes[nodeID] = rt
+		rt.storeUsers([]panelUser{{ID: 42}})
+	}
+
+	type admissionResult struct {
+		reason  string
+		release func()
+	}
+	results := make(chan admissionResult, attempts)
+	var workers sync.WaitGroup
+	for index := 0; index < attempts; index++ {
+		workers.Add(1)
+		go func(nodeID int) {
+			defer workers.Done()
+			reason, release := app.TryAdmitConnection(userEmail(nodeID, 42, true), "203.0.113.42", "example.com", 443)
+			results <- admissionResult{reason: reason, release: release}
+		}(app.nodeOrder[index%len(app.nodeOrder)])
+	}
+	workers.Wait()
+	close(results)
+
+	accepted := 0
+	rejected := 0
+	var releases []func()
+	for result := range results {
+		switch result.reason {
+		case "":
+			accepted++
+			releases = append(releases, result.release)
+		case "global_connection_limit":
+			rejected++
+		default:
+			t.Fatalf("unexpected admission reason: %s", result.reason)
+		}
+	}
+	if accepted != limit || rejected != attempts-limit {
+		t.Fatalf("accepted/rejected=%d/%d, want %d/%d", accepted, rejected, limit, attempts-limit)
+	}
+	if got := atomic.LoadInt64(&app.activeTotalConns); got != limit {
+		t.Fatalf("global active connections=%d, want %d", got, limit)
+	}
+	if got := atomic.LoadUint64(&app.globalRejected); got != attempts-limit {
+		t.Fatalf("global rejected connections=%d, want %d", got, attempts-limit)
+	}
+
+	for _, release := range releases {
+		release()
+		release()
+	}
+	if got := atomic.LoadInt64(&app.activeTotalConns); got != 0 {
+		t.Fatalf("global active connections after release=%d, want 0", got)
+	}
+	for _, rt := range app.nodes {
+		if got := rt.activeConnectionCount(42); got != 0 {
+			t.Fatalf("node %d active connections after release=%d, want 0", rt.nodeID, got)
+		}
+	}
+}
+
+func TestGlobalConnectionLimitReleasesAndReusesSlots(t *testing.T) {
+	app := &App{
+		nodes:          make(map[int]*nodeRuntime),
+		nodeOrder:      []int{1},
+		lifecycleState: appLifecycleRunning,
+		maxUserConns:   1,
+		maxTotalConns:  2,
+	}
+	rt := newNodeRuntime(app, 1, false)
+	app.nodes[1] = rt
+	rt.storeUsers([]panelUser{{ID: 41}, {ID: 42}, {ID: 43}})
+
+	firstReason, firstRelease := app.TryAdmitConnection("sspanel-user-41", "203.0.113.41", "example.com", 443)
+	if firstReason != "" || firstRelease == nil {
+		t.Fatalf("first admission=(%q, %v), want success", firstReason, firstRelease != nil)
+	}
+	if reason, release := app.TryAdmitConnection("sspanel-user-41", "203.0.113.41", "example.com", 443); reason != "connection_limit" || release != nil {
+		t.Fatalf("per-user admission=(%q, %v), want connection_limit", reason, release != nil)
+	}
+	secondReason, secondRelease := app.TryAdmitConnection("sspanel-user-42", "203.0.113.42", "example.com", 443)
+	if secondReason != "" || secondRelease == nil {
+		t.Fatalf("second admission=(%q, %v), want success", secondReason, secondRelease != nil)
+	}
+	if reason, release := app.TryAdmitConnection("sspanel-user-43", "203.0.113.43", "example.com", 443); reason != "global_connection_limit" || release != nil {
+		t.Fatalf("global admission=(%q, %v), want global_connection_limit", reason, release != nil)
+	}
+
+	firstRelease()
+	thirdReason, thirdRelease := app.TryAdmitConnection("sspanel-user-43", "203.0.113.43", "example.com", 443)
+	if thirdReason != "" || thirdRelease == nil {
+		t.Fatalf("reused slot admission=(%q, %v), want success", thirdReason, thirdRelease != nil)
+	}
+	secondRelease()
+	thirdRelease()
+	if got := atomic.LoadInt64(&app.activeTotalConns); got != 0 {
+		t.Fatalf("global active connections=%d, want 0", got)
+	}
+}
+
+func TestLegacyConnectionAdmissionUsesGlobalLimit(t *testing.T) {
+	app := &App{
+		nodes:         make(map[int]*nodeRuntime),
+		nodeOrder:     []int{1},
+		maxUserConns:  10,
+		maxTotalConns: 1,
+	}
+	rt := newNodeRuntime(app, 1, false)
+	app.nodes[1] = rt
+	rt.storeUsers([]panelUser{{ID: 41}, {ID: 42}})
+
+	if reason := app.TryRecordConnectionOpen("sspanel-user-41"); reason != "" {
+		t.Fatalf("first legacy admission rejected: %s", reason)
+	}
+	if reason := app.TryRecordConnectionOpen("sspanel-user-42"); reason != "global_connection_limit" {
+		t.Fatalf("second legacy admission=%q, want global_connection_limit", reason)
+	}
+	app.RecordConnectionClose("sspanel-user-41")
+	if reason := app.TryRecordConnectionOpen("sspanel-user-42"); reason != "" {
+		t.Fatalf("released legacy slot was not reusable: %s", reason)
+	}
+	app.RecordConnectionClose("sspanel-user-42")
+	if got := atomic.LoadInt64(&app.activeTotalConns); got != 0 {
+		t.Fatalf("global active connections=%d, want 0", got)
+	}
+}
+
 func TestConnectionAdmissionRejectsRemovedUser(t *testing.T) {
 	app := &App{
 		nodes:     make(map[int]*nodeRuntime),

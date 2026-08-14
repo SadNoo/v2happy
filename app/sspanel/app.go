@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
@@ -112,6 +113,9 @@ type App struct {
 	dbBackoffMax     time.Duration
 	multiNodeStagger time.Duration
 	maxUserConns     int
+	maxTotalConns    int64
+	activeTotalConns int64
+	globalRejected   uint64
 }
 
 type nodeRuntime struct {
@@ -266,6 +270,7 @@ func New(ctx context.Context, config *Config) (*App, error) {
 		dbBackoffMax:     durationFromEnvSeconds("DB_BACKOFF_MAX_SEC", 300, 1, 86400),
 		multiNodeStagger: durationFromEnvMilliseconds("MULTI_NODE_STAGGER_MS", 2000, 0, 30000),
 		maxUserConns:     integerFromEnv("MAX_CONNECTIONS_PER_USER", 800, 0, 1000000),
+		maxTotalConns:    int64(integerFromEnv("MAX_CONNECTIONS_TOTAL", 3000, 0, 1000000)),
 	}
 	if app.dbBackoffMax < app.dbBackoffBase {
 		app.dbBackoffMax = app.dbBackoffBase
@@ -357,7 +362,8 @@ func (a *App) Start() (startErr error) {
 		" db_backoff_base_sec=", int64(a.dbBackoffBase/time.Second),
 		" db_backoff_max_sec=", int64(a.dbBackoffMax/time.Second),
 		" multi_node_stagger_ms=", a.multiNodeStagger.Milliseconds(),
-		" max_connections_per_user=", a.maxUserConns)
+		" max_connections_per_user=", a.maxUserConns,
+		" max_connections_total=", a.maxTotalConns)
 	logInfo("SSPanel INFO: using SSpanel direct MySQL mode")
 	logInfo("SSPanel INFO: configured nodes=", a.nodeOrder)
 	if a.config.GetUseMySQL() == 0 {
@@ -463,6 +469,9 @@ func (a *App) RecordConnectionOpen(email string) {
 	if !ok {
 		return
 	}
+	if !a.tryReserveGlobalConnection() {
+		return
+	}
 	rt.addActiveConnection(userID)
 }
 
@@ -476,7 +485,14 @@ func (a *App) TryRecordConnectionOpen(email string) string {
 	if !ok {
 		return ""
 	}
-	return rt.tryAddAuthorizedConnection(userID, a.maxUserConns)
+	if !a.tryReserveGlobalConnection() {
+		return "global_connection_limit"
+	}
+	if reason := rt.tryAddAuthorizedConnection(userID, a.maxUserConns); reason != "" {
+		a.releaseGlobalConnection()
+		return reason
+	}
+	return ""
 }
 
 // TryAdmitConnection validates an SSPanel connection against one consistent
@@ -537,6 +553,9 @@ func (a *App) TryAdmitConnection(email string, sourceIP string, address string, 
 		rt.connectionRejected++
 		return "connection_limit", nil
 	}
+	if !a.tryReserveGlobalConnection() {
+		return "global_connection_limit", nil
+	}
 	if rt.activeConns == nil {
 		rt.activeConns = make(map[int]int)
 	}
@@ -544,7 +563,9 @@ func (a *App) TryAdmitConnection(email string, sourceIP string, address string, 
 	var releaseOnce sync.Once
 	return "", func() {
 		releaseOnce.Do(func() {
-			rt.removeActiveConnection(userID)
+			if rt.removeActiveConnection(userID) {
+				a.releaseGlobalConnection()
+			}
 		})
 	}
 }
@@ -554,7 +575,34 @@ func (a *App) RecordConnectionClose(email string) {
 	if !ok {
 		return
 	}
-	rt.removeActiveConnection(userID)
+	if rt.removeActiveConnection(userID) {
+		a.releaseGlobalConnection()
+	}
+}
+
+func (a *App) tryReserveGlobalConnection() bool {
+	for {
+		current := atomic.LoadInt64(&a.activeTotalConns)
+		if a.maxTotalConns > 0 && current >= a.maxTotalConns {
+			atomic.AddUint64(&a.globalRejected, 1)
+			return false
+		}
+		if atomic.CompareAndSwapInt64(&a.activeTotalConns, current, current+1) {
+			return true
+		}
+	}
+}
+
+func (a *App) releaseGlobalConnection() {
+	for {
+		current := atomic.LoadInt64(&a.activeTotalConns)
+		if current <= 0 {
+			return
+		}
+		if atomic.CompareAndSwapInt64(&a.activeTotalConns, current, current-1) {
+			return
+		}
+	}
 }
 
 func (rt *nodeRuntime) addActiveConnection(userID int) {
@@ -593,14 +641,16 @@ func (rt *nodeRuntime) tryAddAuthorizedConnection(userID int, limit int) string 
 	return ""
 }
 
-func (rt *nodeRuntime) removeActiveConnection(userID int) {
+func (rt *nodeRuntime) removeActiveConnection(userID int) bool {
 	rt.access.Lock()
-	if count := rt.activeConns[userID]; count > 1 {
+	count := rt.activeConns[userID]
+	if count > 1 {
 		rt.activeConns[userID] = count - 1
-	} else {
+	} else if count == 1 {
 		delete(rt.activeConns, userID)
 	}
 	rt.access.Unlock()
+	return count > 0
 }
 
 func (rt *nodeRuntime) recordAliveIP(userID int, ip string) {
@@ -2480,6 +2530,9 @@ func (a *App) logMemoryDiagnostics(now time.Time) {
 		" active_users=", totalActiveUsers,
 		" active_connections=", totalActiveConnections,
 		" connection_limit_rejected=", totalConnectionRejected,
+		" global_active_connections=", atomic.LoadInt64(&a.activeTotalConns),
+		" global_connection_limit=", a.maxTotalConns,
+		" global_connection_limit_rejected=", atomic.LoadUint64(&a.globalRejected),
 		" cached_users=", totalCachedUsers,
 		" inbound_users=", totalInboundUsers,
 		" inbound_rebuilds=", totalInboundRebuilds,

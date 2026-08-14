@@ -1,6 +1,6 @@
 FROM golang:1.15.15-buster AS builder
 
-ARG V2HAPPY_VERSION=8.3
+ARG V2HAPPY_VERSION=8.4
 ARG V2HAPPY_COMMIT=unknown
 
 WORKDIR /src
@@ -25,10 +25,13 @@ COPY --from=builder /out/v2happy /usr/local/bin/v2happy
 COPY --from=builder /out/v2happy-config /usr/local/bin/v2happy-config
 COPY docker/v2lite/entrypoint.sh /entrypoint.sh
 
-RUN chmod +x /entrypoint.sh \
+RUN /bin/sh -n /entrypoint.sh \
+    && chmod +x /entrypoint.sh \
     && mkdir -p /etc/v2happy
 
 ENV GOGC=20
 ENV GODEBUG=madvdontneed=1,scavengepercent=10
+ENV NOFILE_MIN=65535
+ENV MAX_CONNECTIONS_TOTAL=3000
 
 ENTRYPOINT ["/entrypoint.sh"]
