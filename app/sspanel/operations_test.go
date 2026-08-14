@@ -173,6 +173,174 @@ func TestUserConnectionLimitIsAtomic(t *testing.T) {
 	}
 }
 
+func TestNodeConnectionLimitIsAtomic(t *testing.T) {
+	const limit = 64
+	const attempts = 256
+	rt := &nodeRuntime{
+		activeConns:    make(map[int]int),
+		maxConnections: limit,
+	}
+	acceptedUsers := make(chan int, attempts)
+	var workers sync.WaitGroup
+	for userID := 1; userID <= attempts; userID++ {
+		workers.Add(1)
+		go func(id int) {
+			defer workers.Done()
+			if rt.tryAddActiveConnection(id, 0) {
+				acceptedUsers <- id
+			}
+		}(userID)
+	}
+	workers.Wait()
+	close(acceptedUsers)
+
+	var accepted []int
+	for userID := range acceptedUsers {
+		accepted = append(accepted, userID)
+	}
+	if len(accepted) != limit {
+		t.Fatalf("accepted=%d, want %d", len(accepted), limit)
+	}
+	metrics := rt.runtimeMapCounts()
+	if metrics.ActiveConnections != limit || metrics.AccountedConnections != limit {
+		t.Fatalf("active/accounted=%d/%d, want %d/%d", metrics.ActiveConnections, metrics.AccountedConnections, limit, limit)
+	}
+	if metrics.PeakConnections != limit {
+		t.Fatalf("peak connections=%d, want %d", metrics.PeakConnections, limit)
+	}
+	if metrics.NodeRejected != attempts-limit {
+		t.Fatalf("node rejected=%d, want %d", metrics.NodeRejected, attempts-limit)
+	}
+
+	for _, userID := range accepted {
+		if !rt.removeActiveConnection(userID) {
+			t.Fatalf("accepted user %d had no active connection", userID)
+		}
+	}
+	if !rt.tryAddActiveConnection(attempts+1, 0) {
+		t.Fatal("released node connection slot was not reusable")
+	}
+	metrics = rt.runtimeMapCounts()
+	if metrics.ActiveConnections != 1 || metrics.PeakConnections != limit {
+		t.Fatalf("active/peak after reuse=%d/%d, want 1/%d", metrics.ActiveConnections, metrics.PeakConnections, limit)
+	}
+}
+
+func TestNodeConnectionLimitDoesNotConsumeGlobalSlot(t *testing.T) {
+	app := &App{
+		nodes:          make(map[int]*nodeRuntime),
+		nodeOrder:      []int{1},
+		lifecycleState: appLifecycleRunning,
+		maxUserConns:   10,
+		maxNodeConns:   2,
+		maxTotalConns:  10,
+	}
+	rt := newNodeRuntime(app, 1, false)
+	app.nodes[1] = rt
+	rt.storeUsers([]panelUser{{ID: 41}, {ID: 42}, {ID: 43}})
+
+	var releases []func()
+	for _, userID := range []int{41, 42} {
+		reason, release := app.TryAdmitConnection(userEmail(1, userID, false), "203.0.113.1", "example.com", 443)
+		if reason != "" || release == nil {
+			t.Fatalf("user %d admission=(%q, %v), want success", userID, reason, release != nil)
+		}
+		releases = append(releases, release)
+	}
+	reason, release := app.TryAdmitConnection(userEmail(1, 43, false), "203.0.113.1", "example.com", 443)
+	if reason != "node_connection_limit" || release != nil {
+		t.Fatalf("third admission=(%q, %v), want node_connection_limit", reason, release != nil)
+	}
+	if got := atomic.LoadInt64(&app.activeTotalConns); got != 2 {
+		t.Fatalf("global active connections=%d, want 2", got)
+	}
+	if got := atomic.LoadUint64(&app.globalRejected); got != 0 {
+		t.Fatalf("global rejected=%d, want 0", got)
+	}
+	for _, release := range releases {
+		release()
+	}
+}
+
+func TestParseNodeConnectionOverrides(t *testing.T) {
+	overrides, err := parseNodeConnectionOverrides("37:3000, 38:2000,39:0", []uint32{37, 38, 39})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(overrides) != 3 || overrides[37] != 3000 || overrides[38] != 2000 || overrides[39] != 0 {
+		t.Fatalf("unexpected overrides: %#v", overrides)
+	}
+	if got := formatNodeConnectionOverrides(overrides); got != "37:3000,38:2000,39:0" {
+		t.Fatalf("formatted overrides=%q", got)
+	}
+	app := &App{maxNodeConns: 2500, nodeConnOverrides: overrides}
+	if got := newNodeRuntime(app, 37, true).maxConnections; got != 3000 {
+		t.Fatalf("node 37 connection limit=%d, want 3000", got)
+	}
+	if got := newNodeRuntime(app, 40, true).maxConnections; got != 2500 {
+		t.Fatalf("node 40 default connection limit=%d, want 2500", got)
+	}
+
+	invalid := []string{
+		"37",
+		"node:100",
+		"37:-1",
+		"37:1000001",
+		"37:100,37:200",
+		"40:100",
+	}
+	for _, raw := range invalid {
+		if _, err := parseNodeConnectionOverrides(raw, []uint32{37, 38, 39}); err == nil {
+			t.Errorf("parseNodeConnectionOverrides(%q) succeeded, want error", raw)
+		}
+	}
+}
+
+func TestParseProcOpenFileLimits(t *testing.T) {
+	raw := "Limit                     Soft Limit           Hard Limit           Units\n" +
+		"Max open files            131072               524288               files\n"
+	soft, hard, ok := parseProcOpenFileLimits(raw)
+	if !ok || soft != 131072 || hard != 524288 {
+		t.Fatalf("parsed limits=(%d, %d, %v), want (131072, 524288, true)", soft, hard, ok)
+	}
+	soft, hard, ok = parseProcOpenFileLimits("Max open files            unlimited            unlimited            files\n")
+	if !ok || soft != -1 || hard != -1 {
+		t.Fatalf("parsed unlimited limits=(%d, %d, %v), want (-1, -1, true)", soft, hard, ok)
+	}
+}
+
+func TestFDPressureLevel(t *testing.T) {
+	cases := []struct {
+		open  int
+		limit int64
+		want  uint8
+	}{
+		{open: 699, limit: 1000, want: 0},
+		{open: 700, limit: 1000, want: 1},
+		{open: 850, limit: 1000, want: 2},
+		{open: 950, limit: 1000, want: 3},
+	}
+	for _, test := range cases {
+		status := procFDStatus{Open: test.open, SoftLimit: test.limit, UsagePercent: float64(test.open) * 100 / float64(test.limit), Available: true}
+		if got := fdPressureLevel(status); got != test.want {
+			t.Errorf("fdPressureLevel(open=%d limit=%d)=%d, want %d", test.open, test.limit, got, test.want)
+		}
+	}
+}
+
+func TestReadProcFDStatusOnLinux(t *testing.T) {
+	if _, err := os.Stat("/proc/self/fd"); err != nil {
+		t.Skip("procfs is unavailable")
+	}
+	status := readProcFDStatus()
+	if !status.Available {
+		t.Fatal("procfs is present but FD status is unavailable")
+	}
+	if status.Open <= 0 || status.SoftLimit == 0 || status.HardLimit == 0 {
+		t.Fatalf("invalid FD status: %#v", status)
+	}
+}
+
 func TestGlobalConnectionLimitIsAtomicAcrossNodes(t *testing.T) {
 	const limit = 64
 	const attempts = 256
@@ -226,6 +394,9 @@ func TestGlobalConnectionLimitIsAtomicAcrossNodes(t *testing.T) {
 	if got := atomic.LoadInt64(&app.activeTotalConns); got != limit {
 		t.Fatalf("global active connections=%d, want %d", got, limit)
 	}
+	if got := atomic.LoadInt64(&app.peakTotalConns); got != limit {
+		t.Fatalf("global peak connections=%d, want %d", got, limit)
+	}
 	if got := atomic.LoadUint64(&app.globalRejected); got != attempts-limit {
 		t.Fatalf("global rejected connections=%d, want %d", got, attempts-limit)
 	}
@@ -236,6 +407,9 @@ func TestGlobalConnectionLimitIsAtomicAcrossNodes(t *testing.T) {
 	}
 	if got := atomic.LoadInt64(&app.activeTotalConns); got != 0 {
 		t.Fatalf("global active connections after release=%d, want 0", got)
+	}
+	if got := atomic.LoadInt64(&app.peakTotalConns); got != limit {
+		t.Fatalf("global peak connections after release=%d, want %d", got, limit)
 	}
 	for _, rt := range app.nodes {
 		if got := rt.activeConnectionCount(42); got != 0 {

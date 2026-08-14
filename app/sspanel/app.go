@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"io"
 	"io/ioutil"
 	"math"
 	"net"
@@ -56,6 +57,7 @@ const blockIPMaxEntries = 20000
 const blockIPQueryLimit = 50000
 const aliveIPPerUserMax = 8
 const aliveIPNodeMax = 20000
+const maxConfiguredConnectionLimit = 1000000
 
 var (
 	backendVersion = "development"
@@ -107,15 +109,22 @@ type App struct {
 
 	lastMemoryReport time.Time
 	initialSyncDone  bool
+	fdPressureLevel  uint8
 
-	dbSlowThreshold  time.Duration
-	dbBackoffBase    time.Duration
-	dbBackoffMax     time.Duration
-	multiNodeStagger time.Duration
-	maxUserConns     int
-	maxTotalConns    int64
-	activeTotalConns int64
-	globalRejected   uint64
+	dbSlowThreshold   time.Duration
+	dbBackoffBase     time.Duration
+	dbBackoffMax      time.Duration
+	dbConnMaxLifetime time.Duration
+	dbMaxOpenConns    int
+	dbMaxIdleConns    int
+	multiNodeStagger  time.Duration
+	maxUserConns      int
+	maxNodeConns      int
+	nodeConnOverrides map[int]int
+	maxTotalConns     int64
+	activeTotalConns  int64
+	peakTotalConns    int64
+	globalRejected    uint64
 }
 
 type nodeRuntime struct {
@@ -139,6 +148,10 @@ type nodeRuntime struct {
 	detectLogs      map[detectLogKey]struct{}
 	lastTraffic     map[int]trafficPair
 	activeConns     map[int]int
+	maxConnections  int
+	activeTotal     int
+	activePeak      int
+	nodeRejected    uint64
 
 	inboundSignature    string
 	inboundSettings     vmessNodeSettings
@@ -254,26 +267,39 @@ func New(ctx context.Context, config *Config) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
+	nodeConnOverrides, err := parseNodeConnectionOverrides(os.Getenv("MAX_CONNECTIONS_BY_NODE"), nodeIDs)
+	if err != nil {
+		return nil, newError("SSPanel ERROR: invalid MAX_CONNECTIONS_BY_NODE").Base(err).AtError()
+	}
 	appCtx, cancel := context.WithCancel(ctx)
 	app := &App{
-		ctx:              appCtx,
-		cancel:           cancel,
-		config:           config,
-		done:             make(chan struct{}),
-		nodes:            make(map[int]*nodeRuntime, len(nodeIDs)),
-		nodeOrder:        make([]int, 0, len(nodeIDs)),
-		multiNode:        len(nodeIDs) > 1,
-		portOwners:       make(map[int]int),
-		unblockedIPs:     make(map[string]int64),
-		dbSlowThreshold:  durationFromEnvMilliseconds("DB_SLOW_QUERY_MS", 2000, 0, 60000),
-		dbBackoffBase:    durationFromEnvSeconds("DB_BACKOFF_BASE_SEC", 30, 1, 3600),
-		dbBackoffMax:     durationFromEnvSeconds("DB_BACKOFF_MAX_SEC", 300, 1, 86400),
-		multiNodeStagger: durationFromEnvMilliseconds("MULTI_NODE_STAGGER_MS", 2000, 0, 30000),
-		maxUserConns:     integerFromEnv("MAX_CONNECTIONS_PER_USER", 800, 0, 1000000),
-		maxTotalConns:    int64(integerFromEnv("MAX_CONNECTIONS_TOTAL", 3000, 0, 1000000)),
+		ctx:               appCtx,
+		cancel:            cancel,
+		config:            config,
+		done:              make(chan struct{}),
+		nodes:             make(map[int]*nodeRuntime, len(nodeIDs)),
+		nodeOrder:         make([]int, 0, len(nodeIDs)),
+		multiNode:         len(nodeIDs) > 1,
+		portOwners:        make(map[int]int),
+		unblockedIPs:      make(map[string]int64),
+		dbSlowThreshold:   durationFromEnvMilliseconds("DB_SLOW_QUERY_MS", 2000, 0, 60000),
+		dbBackoffBase:     durationFromEnvSeconds("DB_BACKOFF_BASE_SEC", 30, 1, 3600),
+		dbBackoffMax:      durationFromEnvSeconds("DB_BACKOFF_MAX_SEC", 300, 1, 86400),
+		dbConnMaxLifetime: durationFromEnvSeconds("DB_CONN_MAX_LIFETIME_SEC", 300, 30, 86400),
+		dbMaxOpenConns:    integerFromEnv("DB_MAX_OPEN_CONNS", 8, 1, 100),
+		dbMaxIdleConns:    integerFromEnv("DB_MAX_IDLE_CONNS", 4, 0, 100),
+		multiNodeStagger:  durationFromEnvMilliseconds("MULTI_NODE_STAGGER_MS", 3000, 0, 30000),
+		maxUserConns:      integerFromEnv("MAX_CONNECTIONS_PER_USER", 800, 0, 1000000),
+		maxNodeConns:      integerFromEnv("MAX_CONNECTIONS_PER_NODE", 2500, 0, maxConfiguredConnectionLimit),
+		nodeConnOverrides: nodeConnOverrides,
+		maxTotalConns:     int64(integerFromEnv("MAX_CONNECTIONS_TOTAL", 6000, 0, maxConfiguredConnectionLimit)),
 	}
 	if app.dbBackoffMax < app.dbBackoffBase {
 		app.dbBackoffMax = app.dbBackoffBase
+	}
+	if app.dbMaxIdleConns > app.dbMaxOpenConns {
+		logWarning("SSPanel WARNING: DB_MAX_IDLE_CONNS exceeds DB_MAX_OPEN_CONNS; clamping idle connections to "+strconv.Itoa(app.dbMaxOpenConns), nil)
+		app.dbMaxIdleConns = app.dbMaxOpenConns
 	}
 	for _, nodeID := range nodeIDs {
 		rt := newNodeRuntime(app, int(nodeID), len(nodeIDs) > 1)
@@ -312,7 +338,65 @@ func normalizeNodeIDs(raw []uint32) ([]uint32, error) {
 	return result, nil
 }
 
+func parseNodeConnectionOverrides(raw string, nodeIDs []uint32) (map[int]int, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	configured := make(map[int]struct{}, len(nodeIDs))
+	for _, nodeID := range nodeIDs {
+		configured[int(nodeID)] = struct{}{}
+	}
+	result := make(map[int]int)
+	for _, rawItem := range strings.Split(raw, ",") {
+		item := strings.TrimSpace(rawItem)
+		if item == "" {
+			continue
+		}
+		parts := strings.SplitN(item, ":", 2)
+		if len(parts) != 2 {
+			return nil, fmt.Errorf("entry %q must use node_id:limit", item)
+		}
+		nodeID, err := strconv.Atoi(strings.TrimSpace(parts[0]))
+		if err != nil || nodeID <= 0 {
+			return nil, fmt.Errorf("entry %q has an invalid node_id", item)
+		}
+		if _, ok := configured[nodeID]; !ok {
+			return nil, fmt.Errorf("entry %q refers to an unconfigured node", item)
+		}
+		if _, duplicate := result[nodeID]; duplicate {
+			return nil, fmt.Errorf("entry %q duplicates node_id %d", item, nodeID)
+		}
+		limit, err := strconv.Atoi(strings.TrimSpace(parts[1]))
+		if err != nil || limit < 0 || limit > maxConfiguredConnectionLimit {
+			return nil, fmt.Errorf("entry %q has an invalid connection limit", item)
+		}
+		result[nodeID] = limit
+	}
+	return result, nil
+}
+
+func formatNodeConnectionOverrides(overrides map[int]int) string {
+	if len(overrides) == 0 {
+		return "none"
+	}
+	nodeIDs := make([]int, 0, len(overrides))
+	for nodeID := range overrides {
+		nodeIDs = append(nodeIDs, nodeID)
+	}
+	sort.Ints(nodeIDs)
+	parts := make([]string, 0, len(nodeIDs))
+	for _, nodeID := range nodeIDs {
+		parts = append(parts, strconv.Itoa(nodeID)+":"+strconv.Itoa(overrides[nodeID]))
+	}
+	return strings.Join(parts, ",")
+}
+
 func newNodeRuntime(app *App, nodeID int, multiNode bool) *nodeRuntime {
+	maxConnections := app.maxNodeConns
+	if override, ok := app.nodeConnOverrides[nodeID]; ok {
+		maxConnections = override
+	}
 	return &nodeRuntime{
 		app:            app,
 		nodeID:         nodeID,
@@ -330,6 +414,7 @@ func newNodeRuntime(app *App, nodeID int, multiNode bool) *nodeRuntime {
 		detectLogs:     make(map[detectLogKey]struct{}),
 		lastTraffic:    make(map[int]trafficPair),
 		activeConns:    make(map[int]int),
+		maxConnections: maxConnections,
 	}
 }
 
@@ -361,8 +446,13 @@ func (a *App) Start() (startErr error) {
 		" db_slow_query_ms=", a.dbSlowThreshold.Milliseconds(),
 		" db_backoff_base_sec=", int64(a.dbBackoffBase/time.Second),
 		" db_backoff_max_sec=", int64(a.dbBackoffMax/time.Second),
+		" db_max_open_connections=", a.dbMaxOpenConns,
+		" db_max_idle_connections=", a.dbMaxIdleConns,
+		" db_conn_max_lifetime_sec=", int64(a.dbConnMaxLifetime/time.Second),
 		" multi_node_stagger_ms=", a.multiNodeStagger.Milliseconds(),
 		" max_connections_per_user=", a.maxUserConns,
+		" max_connections_per_node=", a.maxNodeConns,
+		" max_connections_by_node=", formatNodeConnectionOverrides(a.nodeConnOverrides),
 		" max_connections_total=", a.maxTotalConns)
 	logInfo("SSPanel INFO: using SSpanel direct MySQL mode")
 	logInfo("SSPanel INFO: configured nodes=", a.nodeOrder)
@@ -373,9 +463,9 @@ func (a *App) Start() (startErr error) {
 	if err != nil {
 		return err
 	}
-	db.SetMaxOpenConns(4)
-	db.SetMaxIdleConns(2)
-	db.SetConnMaxLifetime(5 * time.Minute)
+	db.SetMaxOpenConns(a.dbMaxOpenConns)
+	db.SetMaxIdleConns(a.dbMaxIdleConns)
+	db.SetConnMaxLifetime(a.dbConnMaxLifetime)
 	if err := db.PingContext(a.ctx); err != nil {
 		_ = db.Close()
 		return err
@@ -472,7 +562,9 @@ func (a *App) RecordConnectionOpen(email string) {
 	if !a.tryReserveGlobalConnection() {
 		return
 	}
-	rt.addActiveConnection(userID)
+	if !rt.tryAddActiveConnection(userID, 0) {
+		a.releaseGlobalConnection()
+	}
 }
 
 func (a *App) TryRecordConnectionOpen(email string) string {
@@ -549,17 +641,13 @@ func (a *App) TryAdmitConnection(email string, sourceIP string, address string, 
 		rt.queueDetectLogLocked(userID, matchedRuleID)
 		return "blockedrule", nil
 	}
-	if a.maxUserConns > 0 && rt.activeConns[userID] >= a.maxUserConns {
-		rt.connectionRejected++
-		return "connection_limit", nil
+	if reason := rt.connectionLimitReasonLocked(userID, a.maxUserConns); reason != "" {
+		return reason, nil
 	}
 	if !a.tryReserveGlobalConnection() {
 		return "global_connection_limit", nil
 	}
-	if rt.activeConns == nil {
-		rt.activeConns = make(map[int]int)
-	}
-	rt.activeConns[userID]++
+	rt.addActiveConnectionLocked(userID)
 	var releaseOnce sync.Once
 	return "", func() {
 		releaseOnce.Do(func() {
@@ -588,6 +676,7 @@ func (a *App) tryReserveGlobalConnection() bool {
 			return false
 		}
 		if atomic.CompareAndSwapInt64(&a.activeTotalConns, current, current+1) {
+			updateAtomicPeak(&a.peakTotalConns, current+1)
 			return true
 		}
 	}
@@ -605,21 +694,13 @@ func (a *App) releaseGlobalConnection() {
 	}
 }
 
-func (rt *nodeRuntime) addActiveConnection(userID int) {
-	rt.tryAddActiveConnection(userID, 0)
-}
-
 func (rt *nodeRuntime) tryAddActiveConnection(userID int, limit int) bool {
 	rt.access.Lock()
 	defer rt.access.Unlock()
-	if limit > 0 && rt.activeConns[userID] >= limit {
-		rt.connectionRejected++
+	if rt.connectionLimitReasonLocked(userID, limit) != "" {
 		return false
 	}
-	if rt.activeConns == nil {
-		rt.activeConns = make(map[int]int)
-	}
-	rt.activeConns[userID]++
+	rt.addActiveConnectionLocked(userID)
 	return true
 }
 
@@ -630,15 +711,34 @@ func (rt *nodeRuntime) tryAddAuthorizedConnection(userID int, limit int) string 
 		rt.connectionRejected++
 		return "user_inactive"
 	}
-	if limit > 0 && rt.activeConns[userID] >= limit {
+	if reason := rt.connectionLimitReasonLocked(userID, limit); reason != "" {
+		return reason
+	}
+	rt.addActiveConnectionLocked(userID)
+	return ""
+}
+
+func (rt *nodeRuntime) connectionLimitReasonLocked(userID int, userLimit int) string {
+	if userLimit > 0 && rt.activeConns[userID] >= userLimit {
 		rt.connectionRejected++
 		return "connection_limit"
 	}
+	if rt.maxConnections > 0 && rt.activeTotal >= rt.maxConnections {
+		rt.nodeRejected++
+		return "node_connection_limit"
+	}
+	return ""
+}
+
+func (rt *nodeRuntime) addActiveConnectionLocked(userID int) {
 	if rt.activeConns == nil {
 		rt.activeConns = make(map[int]int)
 	}
 	rt.activeConns[userID]++
-	return ""
+	rt.activeTotal++
+	if rt.activeTotal > rt.activePeak {
+		rt.activePeak = rt.activeTotal
+	}
 }
 
 func (rt *nodeRuntime) removeActiveConnection(userID int) bool {
@@ -649,8 +749,20 @@ func (rt *nodeRuntime) removeActiveConnection(userID int) bool {
 	} else if count == 1 {
 		delete(rt.activeConns, userID)
 	}
+	if count > 0 && rt.activeTotal > 0 {
+		rt.activeTotal--
+	}
 	rt.access.Unlock()
 	return count > 0
+}
+
+func updateAtomicPeak(peak *int64, current int64) {
+	for {
+		observed := atomic.LoadInt64(peak)
+		if current <= observed || atomic.CompareAndSwapInt64(peak, observed, current) {
+			return
+		}
+	}
 }
 
 func (rt *nodeRuntime) recordAliveIP(userID int, ip string) {
@@ -1623,7 +1735,20 @@ func (rt *nodeRuntime) aliveIPPendingCounts() (int, int) {
 	return len(rt.aliveIPs), rt.aliveIPRecords
 }
 
-func (rt *nodeRuntime) runtimeMapCounts() (int, int, int, int, int, int, uint64) {
+type nodeRuntimeMetrics struct {
+	RetiringUsers        int
+	TrafficCursors       int
+	DisconnectedUsers    int
+	BlockedIPs           int
+	ActiveUsers          int
+	ActiveConnections    int
+	AccountedConnections int
+	PeakConnections      int
+	ConnectionRejected   uint64
+	NodeRejected         uint64
+}
+
+func (rt *nodeRuntime) runtimeMapCounts() nodeRuntimeMetrics {
 	rt.access.RLock()
 	defer rt.access.RUnlock()
 	activeUsers := 0
@@ -1634,7 +1759,18 @@ func (rt *nodeRuntime) runtimeMapCounts() (int, int, int, int, int, int, uint64)
 			activeConnections += count
 		}
 	}
-	return len(rt.retiringUsers), len(rt.lastTraffic), len(rt.disconnected), len(rt.blockedIPs), activeUsers, activeConnections, rt.connectionRejected
+	return nodeRuntimeMetrics{
+		RetiringUsers:        len(rt.retiringUsers),
+		TrafficCursors:       len(rt.lastTraffic),
+		DisconnectedUsers:    len(rt.disconnected),
+		BlockedIPs:           len(rt.blockedIPs),
+		ActiveUsers:          activeUsers,
+		ActiveConnections:    activeConnections,
+		AccountedConnections: rt.activeTotal,
+		PeakConnections:      rt.activePeak,
+		ConnectionRejected:   rt.connectionRejected,
+		NodeRejected:         rt.nodeRejected,
+	}
 }
 
 func (rt *nodeRuntime) uploadAliveIP(alive map[int]map[string]struct{}) (int, error) {
@@ -2410,6 +2546,14 @@ type procStatusMemory struct {
 	Available bool
 }
 
+type procFDStatus struct {
+	Open         int
+	SoftLimit    int64
+	HardLimit    int64
+	UsagePercent float64
+	Available    bool
+}
+
 func readProcStatusMemory() procStatusMemory {
 	data, err := ioutil.ReadFile("/proc/self/status")
 	if err != nil {
@@ -2443,6 +2587,110 @@ func readProcStatusMemory() procStatusMemory {
 	return result
 }
 
+func readProcFDStatus() procFDStatus {
+	limits, err := ioutil.ReadFile("/proc/self/limits")
+	if err != nil {
+		return procFDStatus{}
+	}
+	soft, hard, ok := parseProcOpenFileLimits(string(limits))
+	if !ok {
+		return procFDStatus{}
+	}
+	openFDs, err := countOpenFileDescriptors("/proc/self/fd")
+	if err != nil {
+		return procFDStatus{}
+	}
+	result := procFDStatus{Open: openFDs, SoftLimit: soft, HardLimit: hard, Available: true}
+	if soft > 0 {
+		result.UsagePercent = float64(openFDs) * 100 / float64(soft)
+	}
+	return result
+}
+
+func parseProcOpenFileLimits(raw string) (int64, int64, bool) {
+	for _, line := range strings.Split(raw, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 5 || fields[0] != "Max" || fields[1] != "open" || fields[2] != "files" {
+			continue
+		}
+		soft, softOK := parseProcLimitValue(fields[3])
+		hard, hardOK := parseProcLimitValue(fields[4])
+		return soft, hard, softOK && hardOK
+	}
+	return 0, 0, false
+}
+
+func parseProcLimitValue(raw string) (int64, bool) {
+	if raw == "unlimited" {
+		return -1, true
+	}
+	value, err := strconv.ParseInt(raw, 10, 64)
+	return value, err == nil && value >= 0
+}
+
+func countOpenFileDescriptors(path string) (int, error) {
+	directory, err := os.Open(path)
+	if err != nil {
+		return 0, err
+	}
+	defer directory.Close()
+	count := 0
+	for {
+		names, readErr := directory.Readdirnames(256)
+		count += len(names)
+		if readErr == io.EOF {
+			return count, nil
+		}
+		if readErr != nil {
+			return 0, readErr
+		}
+	}
+}
+
+func fdPressureLevel(status procFDStatus) uint8 {
+	if !status.Available || status.SoftLimit <= 0 {
+		return 0
+	}
+	switch {
+	case status.UsagePercent >= 95:
+		return 3
+	case status.UsagePercent >= 85:
+		return 2
+	case status.UsagePercent >= 70:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func (a *App) reportFDPressure(status procFDStatus) {
+	if !status.Available {
+		return
+	}
+	level := fdPressureLevel(status)
+	if level == a.fdPressureLevel {
+		return
+	}
+	previous := a.fdPressureLevel
+	a.fdPressureLevel = level
+	details := " open_fds=" + strconv.Itoa(status.Open) +
+		" soft_limit=" + strconv.FormatInt(status.SoftLimit, 10) +
+		" hard_limit=" + strconv.FormatInt(status.HardLimit, 10) +
+		" usage_percent=" + strconv.FormatFloat(status.UsagePercent, 'f', 2, 64)
+	switch level {
+	case 0:
+		if previous > 0 {
+			logInfo("SSPanel INFO: file descriptor pressure recovered", details)
+		}
+	case 1:
+		logInfo("SSPanel INFO: file descriptor usage above 70 percent", details)
+	case 2:
+		logWarning("SSPanel WARNING: file descriptor usage above 85 percent"+details, nil)
+	case 3:
+		newError("SSPanel ERROR: file descriptor usage above 95 percent", details).AtError().WriteToLog()
+	}
+}
+
 func (a *App) logMemoryDiagnostics(now time.Time) {
 	if !reportDue(a.lastMemoryReport, a.config.GetMemoryReportInterval(), now) {
 		return
@@ -2456,8 +2704,15 @@ func (a *App) logMemoryDiagnostics(now time.Time) {
 	var mem runtime.MemStats
 	runtime.ReadMemStats(&mem)
 	procMem := readProcStatusMemory()
+	procFD := readProcFDStatus()
+	a.reportFDPressure(procFD)
 	statsCounters, statsUserCounters := a.statsCounterCounts()
 	sharedDetectRules, sharedUnblockIPs := a.sharedPolicyCounts()
+	dbStatsAvailable := a.db != nil
+	var dbStats sql.DBStats
+	if dbStatsAvailable {
+		dbStats = a.db.Stats()
+	}
 
 	totalAliveUsers := 0
 	totalAliveRecords := 0
@@ -2468,6 +2723,7 @@ func (a *App) logMemoryDiagnostics(now time.Time) {
 	totalActiveUsers := 0
 	totalActiveConnections := 0
 	totalConnectionRejected := uint64(0)
+	totalNodeRejected := uint64(0)
 	totalCachedUsers := 0
 	totalInboundUsers := 0
 	totalInboundRebuilds := int64(0)
@@ -2482,16 +2738,17 @@ func (a *App) logMemoryDiagnostics(now time.Time) {
 			continue
 		}
 		aliveUsers, aliveRecords := rt.aliveIPPendingCounts()
-		retiringUsers, trafficCursors, disconnectedUsers, blockedIPs, activeUsers, activeConnections, connectionRejected := rt.runtimeMapCounts()
+		metrics := rt.runtimeMapCounts()
 		totalAliveUsers += aliveUsers
 		totalAliveRecords += aliveRecords
-		totalRetiringUsers += retiringUsers
-		totalTrafficCursors += trafficCursors
-		totalDisconnectedUsers += disconnectedUsers
-		totalBlockedIPs += blockedIPs
-		totalActiveUsers += activeUsers
-		totalActiveConnections += activeConnections
-		totalConnectionRejected += connectionRejected
+		totalRetiringUsers += metrics.RetiringUsers
+		totalTrafficCursors += metrics.TrafficCursors
+		totalDisconnectedUsers += metrics.DisconnectedUsers
+		totalBlockedIPs += metrics.BlockedIPs
+		totalActiveUsers += metrics.ActiveUsers
+		totalActiveConnections += metrics.ActiveConnections
+		totalConnectionRejected += metrics.ConnectionRejected
+		totalNodeRejected += metrics.NodeRejected
 		totalCachedUsers += len(rt.cachedUsers)
 		totalInboundUsers += len(rt.inboundUsers)
 		totalInboundRebuilds += rt.inboundRebuilds
@@ -2499,6 +2756,15 @@ func (a *App) logMemoryDiagnostics(now time.Time) {
 		totalInboundUsersAdded += rt.inboundUsersAdded
 		totalInboundUsersRemoved += rt.inboundUsersRemoved
 		totalInboundUsersChanged += rt.inboundUsersChanged
+		logInfo("SSPanel INFO: node connection diagnostics",
+			" node_id=", nodeID,
+			" active_users=", metrics.ActiveUsers,
+			" active_connections=", metrics.ActiveConnections,
+			" accounted_connections=", metrics.AccountedConnections,
+			" peak_connections=", metrics.PeakConnections,
+			" connection_limit=", rt.maxConnections,
+			" connection_limit_rejected=", metrics.ConnectionRejected,
+			" node_connection_limit_rejected=", metrics.NodeRejected)
 	}
 
 	logInfo("SSPanel INFO: memory diagnostics",
@@ -2517,6 +2783,20 @@ func (a *App) logMemoryDiagnostics(now time.Time) {
 		" vm_data_kb=", procMem.VmData,
 		" vm_swap_kb=", procMem.VmSwap,
 		" proc_threads=", procMem.Threads,
+		" proc_fd_status_available=", procFD.Available,
+		" open_file_descriptors=", procFD.Open,
+		" nofile_soft_limit=", procFD.SoftLimit,
+		" nofile_hard_limit=", procFD.HardLimit,
+		" fd_usage_percent=", strconv.FormatFloat(procFD.UsagePercent, 'f', 2, 64),
+		" db_stats_available=", dbStatsAvailable,
+		" db_max_open_connections=", dbStats.MaxOpenConnections,
+		" db_open_connections=", dbStats.OpenConnections,
+		" db_in_use=", dbStats.InUse,
+		" db_idle=", dbStats.Idle,
+		" db_wait_count=", dbStats.WaitCount,
+		" db_wait_duration_ms=", dbStats.WaitDuration.Milliseconds(),
+		" db_max_idle_closed=", dbStats.MaxIdleClosed,
+		" db_max_lifetime_closed=", dbStats.MaxLifetimeClosed,
 		" stats_counters_total=", statsCounters,
 		" stats_user_counters=", statsUserCounters,
 		" shared_detect_rules=", sharedDetectRules,
@@ -2530,7 +2810,9 @@ func (a *App) logMemoryDiagnostics(now time.Time) {
 		" active_users=", totalActiveUsers,
 		" active_connections=", totalActiveConnections,
 		" connection_limit_rejected=", totalConnectionRejected,
+		" node_connection_limit_rejected=", totalNodeRejected,
 		" global_active_connections=", atomic.LoadInt64(&a.activeTotalConns),
+		" global_peak_connections=", atomic.LoadInt64(&a.peakTotalConns),
 		" global_connection_limit=", a.maxTotalConns,
 		" global_connection_limit_rejected=", atomic.LoadUint64(&a.globalRejected),
 		" cached_users=", totalCachedUsers,

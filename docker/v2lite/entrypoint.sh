@@ -2,7 +2,7 @@
 set -eu
 
 configure_nofile() {
-  requested="${NOFILE_MIN:-65535}"
+  requested="${NOFILE_MIN:-131072}"
   case "$requested" in
     ''|*[!0-9]*)
       echo "SSPanel ERROR: NOFILE_MIN must be a non-negative integer" >&2
